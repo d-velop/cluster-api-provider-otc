@@ -1,0 +1,332 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  labels:
+    clusterctl.cluster.x-k8s.io/move: ""
+  name: otcclustertemplates.infrastructure.cluster.x-k8s.io
+spec:
+  group: infrastructure.cluster.x-k8s.io
+  names:
+    categories:
+    - cluster-api
+    kind: OTCClusterTemplate
+    listKind: OTCClusterTemplateList
+    plural: otcclustertemplates
+    singular: otcclustertemplate
+  scope: Namespaced
+  versions:
+  - name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          OTCClusterTemplate is the Schema for the otcclustertemplates API.
+          It is consumed by CAPI's topology controller (ClusterClass
+          spec.infrastructure.ref) to stamp out OTCCluster objects — there is no
+          reconciler for it in this provider.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: OTCClusterTemplateSpec defines the desired state of OTCClusterTemplate
+            properties:
+              template:
+                description: Template is the OTCCluster template.
+                properties:
+                  metadata:
+                    description: |-
+                      Standard object's metadata (labels/annotations) applied to OTCClusters
+                      created from this template — required by the infra-cluster-template
+                      contract for label/annotation propagation (ClusterClass topology).
+                    minProperties: 1
+                    properties:
+                      annotations:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          annotations is an unstructured key value map stored with a resource that may be
+                          set by external tools to store and retrieve arbitrary metadata. They are not
+                          queryable and should be preserved when modifying objects.
+                          More info: http://kubernetes.io/docs/user-guide/annotations
+                        type: object
+                      labels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          labels is a map of string keys and values that can be used to organize and categorize
+                          (scope and select) objects. May match selectors of replication controllers
+                          and services.
+                          More info: http://kubernetes.io/docs/user-guide/labels
+                        type: object
+                    type: object
+                  spec:
+                    description: |-
+                      Spec is the OTCClusterSpec. It is immutable per the CAPI contract:
+                      change a cluster template by creating a new OTCClusterTemplate, not by
+                      editing this one in place (ClusterClasses reference a specific
+                      template). Metadata above stays mutable. Enforced by
+                      OTCClusterTemplateCustomValidator (internal/webhook/v1beta1), not CEL —
+                      see OTCMachineTemplate's identical comment for why.
+                    properties:
+                      controlPlaneAllowedCIDRs:
+                        description: |-
+                          ControlPlaneAllowedCIDRs restricts which source CIDRs may reach the
+                          Kubernetes API server (TCP 6443) through the default control-plane
+                          security group. Empty (the default) allows 0.0.0.0/0. Applied when the
+                          default security groups are created — changing it on a provisioned
+                          cluster has no effect — and ignored entirely when
+                          spec.network.securityGroups brings custom groups (those rules are the
+                          operator's). The OTC ELB health-probe rule (100.125.0.0/16) is kept
+                          independently in LB mode. Caveat: behind a shared ELB the filter is
+                          only effective when the listener preserves the client source IP;
+                          SNAT'd traffic arrives from the ELB range instead. CIDR syntax is
+                          validated at admission.
+                        items:
+                          minLength: 1
+                          type: string
+                        maxItems: 20
+                        type: array
+                      controlPlaneEndpoint:
+                        description: ControlPlaneEndpoint represents the endpoint
+                          used to communicate with the control plane.
+                        properties:
+                          host:
+                            description: Host is the hostname on which the API server
+                              is serving.
+                            type: string
+                          port:
+                            description: Port is the port on which the API server
+                              is serving.
+                            format: int32
+                            type: integer
+                        required:
+                        - host
+                        - port
+                        type: object
+                      controlPlaneLoadBalancer:
+                        description: |-
+                          ControlPlaneLoadBalancer optionally fronts the control plane with a
+                          load balancer (shared or dedicated ELB, per Type) instead of an EIP
+                          bound to a single CP node.
+                        properties:
+                          availabilityZones:
+                            description: |-
+                              AvailabilityZones lists the OTC availability zones the ELB is spread
+                              across (maps to the ELB availability_zone_list). When empty, the AZ is
+                              derived from Spec.Region as "<region>-01".
+                            items:
+                              minLength: 1
+                              type: string
+                            type: array
+                          enabled:
+                            description: |-
+                              Enabled fronts the control plane with an ELB. When false (the default),
+                              the control-plane endpoint is an EIP associated directly to the
+                              control-plane node.
+                            type: boolean
+                          type:
+                            default: shared
+                            description: |-
+                              Type selects the OTC ELB billing model.
+                              "shared" provisions a shared ELB (OTC guaranteed=false, default).
+                              "dedicated" provisions a single-tenant ELB (OTC guaranteed=true).
+                              Type is immutable: the LB backend (shared v2 vs dedicated v3) is chosen at
+                              creation and cannot change afterward — the built LB's ID and the client
+                              used to manage/tear it down are backend-specific, so flipping Type on a
+                              live cluster would wedge the reconcile. Enforced by the OTCCluster
+                              webhook (and by OTCClusterTemplate's whole-spec immutability), NOT by a
+                              field-level CEL rule: this struct is embedded in the template's spec,
+                              where CEL cannot see the topology dry-run annotation and would break
+                              ClusterClass upgrades (the same trap e0ce4af fixed at template root).
+                            enum:
+                            - dedicated
+                            - shared
+                            type: string
+                        type: object
+                      failureDomains:
+                        description: |-
+                          FailureDomains is the list of OTC availability zones (e.g.
+                          "eu-de-01","eu-de-02") to expose as CAPI failure domains. KCP and
+                          MachineDeployment spread machines across them. When empty, a single
+                          failure domain "<region>-01" is published (no spreading).
+                        items:
+                          minLength: 1
+                          type: string
+                        type: array
+                      identityRef:
+                        description: IdentityRef is a reference to an OTC identity
+                          (credentials) to use for this cluster
+                        properties:
+                          name:
+                            description: |-
+                              Name is the name of the Secret containing the credentials, in the same
+                              namespace as the OTCCluster. Cross-namespace references are deliberately
+                              not supported: they would let any OTCCluster author read any Secret the
+                              controller can access (CAPO takes the same stance; CAPA gates sharing
+                              behind identity CRDs with allowedNamespaces).
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      network:
+                        description: Network contains network configuration
+                        properties:
+                          securityGroups:
+                            description: SecurityGroups defines security groups to
+                              use
+                            items:
+                              description: SecurityGroupSpec defines security group
+                                configuration
+                              properties:
+                                id:
+                                  description: ID is the ID of an existing security
+                                    group
+                                  type: string
+                                name:
+                                  description: Name is the security group name
+                                  type: string
+                                rules:
+                                  description: Rules defines security group rules
+                                  items:
+                                    description: SecurityGroupRule defines a security
+                                      group rule
+                                    properties:
+                                      direction:
+                                        description: Direction is the rule direction
+                                          (ingress/egress)
+                                        enum:
+                                        - ingress
+                                        - egress
+                                        type: string
+                                      portRangeMax:
+                                        description: PortRangeMax is the maximum port
+                                        format: int32
+                                        type: integer
+                                      portRangeMin:
+                                        description: PortRangeMin is the minimum port
+                                        format: int32
+                                        type: integer
+                                      protocol:
+                                        description: Protocol is the IP protocol
+                                        type: string
+                                      remoteGroupID:
+                                        description: |-
+                                          RemoteGroupID scopes the rule to traffic from another security group
+                                          instead of a CIDR. The literal value "self" is resolved to the security
+                                          group the rule belongs to, which is how node-to-node rules (etcd, kubelet)
+                                          are confined to the control-plane nodes.
+                                        type: string
+                                      remoteIPPrefix:
+                                        description: |-
+                                          RemoteIPPrefix is the remote IP prefix (CIDR). Mutually exclusive with
+                                          RemoteGroupID; if both are set, RemoteGroupID wins.
+                                        type: string
+                                    required:
+                                    - direction
+                                    type: object
+                                  type: array
+                              type: object
+                            type: array
+                          skipNATGateway:
+                            description: |-
+                              SkipNATGateway disables the cluster-scoped NAT gateway for outbound
+                              worker egress. Dev/test only — production workloads should rely on
+                              the gateway for shared egress. Useful when every worker has its own
+                              per-machine EIP via OTCMachine.Spec.FloatingIP=true, or when the
+                              OTC NAT service is unavailable.
+                            type: boolean
+                          subnets:
+                            description: Subnets defines the subnets to use. If empty,
+                              new subnets will be created.
+                            items:
+                              description: SubnetSpec defines subnet configuration
+                              properties:
+                                availabilityZone:
+                                  description: AvailabilityZone is the AZ for this
+                                    subnet
+                                  type: string
+                                cidr:
+                                  description: CIDR is the subnet CIDR
+                                  type: string
+                                dns:
+                                  description: |-
+                                    DNS overrides the subnet's DNS resolvers (primary, secondary). Defaults
+                                    to the OTC-internal resolvers (100.125.4.25 / 100.125.129.199), which
+                                    per OTC docs are the same in all regions. Set this for custom-DNS or
+                                    air-gapped setups.
+                                  items:
+                                    type: string
+                                  maxItems: 2
+                                  type: array
+                                id:
+                                  description: ID is the ID of an existing subnet
+                                  type: string
+                                name:
+                                  description: Name is the subnet name
+                                  type: string
+                              type: object
+                            type: array
+                          vpc:
+                            description: VPC defines VPC configuration. If empty,
+                              a new VPC will be created.
+                            properties:
+                              cidr:
+                                default: 192.168.0.0/16
+                                description: CIDR is the CIDR block for the VPC
+                                type: string
+                              id:
+                                description: ID is the ID of an existing VPC to use
+                                type: string
+                              name:
+                                description: Name is the name of the VPC. Used for
+                                  creation or lookup.
+                                type: string
+                            type: object
+                        type: object
+                      region:
+                        description: Region is the OTC region (e.g., "eu-de")
+                        type: string
+                      sshKeyName:
+                        description: |-
+                          SSHKeyName references a pre-existing OTC keypair (by name, in the
+                          cluster's project) to inject into all machines. When set, the provider
+                          neither generates a keypair nor writes the <cluster>-ssh-private-key
+                          Secret, and teardown leaves the keypair alone (it is user-owned; the
+                          user also holds the private key). When empty (the default), a keypair
+                          is generated per cluster and its private key stored in the Secret.
+                          The referenced keypair must exist or machine creation fails.
+                        minLength: 1
+                        type: string
+                    required:
+                    - region
+                    type: object
+                required:
+                - spec
+                type: object
+            required:
+            - template
+            type: object
+        required:
+        - metadata
+        - spec
+        type: object
+    served: true
+    storage: true

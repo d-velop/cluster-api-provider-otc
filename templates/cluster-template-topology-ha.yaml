@@ -1,0 +1,48 @@
+# clusterctl flavor template: topology-ha
+# Generate with:
+#   clusterctl generate cluster <name> --flavor topology-ha \
+#     --kubernetes-version v1.34.9 \
+#     --control-plane-machine-count 3 --worker-machine-count 1 | kubectl apply -f -
+# Requires the otc-credentials Secret in the target namespace (see README) and
+# the otc-ha ClusterClass applied first (clusterclass-otc-ha.yaml, shipped as
+# a release asset). Requires CLUSTER_TOPOLOGY=true +
+# EXP_KUBEADM_BOOTSTRAP_FORMAT_IGNITION=true on CAPI core.
+#
+# HA topology-mode cluster: control-plane nodes behind a shared ELB, spread
+# across the class's failure domains (eu-de-01/02/03), stamped and managed by
+# CAPI's topology controller from the otc-ha ClusterClass. For the in-place
+# upgrade walkthrough (bump spec.topology.version and the imageName variable
+# together — Flatcar bakes kubelet/kubeadm into the image), see
+# docs/clusterclass.md. WARNING: creates real OTC resources, costs money!
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: Cluster
+metadata:
+  name: ${CLUSTER_NAME}
+  labels:
+    cni: cilium  # selects the cilium-cni ClusterResourceSet
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks: ["10.244.0.0/16"]
+    services:
+      cidrBlocks: ["10.96.0.0/12"]
+  topology:
+    class: otc-ha
+    version: ${KUBERNETES_VERSION}
+    controlPlane:
+      replicas: ${CONTROL_PLANE_MACHINE_COUNT}
+    workers:
+      machineDeployments:
+        - class: default-worker
+          name: md-0
+          replicas: ${WORKER_MACHINE_COUNT}
+    # Per-cluster knobs (all optional — class defaults apply, including the
+    # version-coupled imageName, e.g. capi-flatcar-k8s-1.34.9; set it to match
+    # --kubernetes-version):
+    # variables:
+    #   - name: controlPlaneFlavor
+    #     value: c3.large.2
+    #   - name: workerFlavor
+    #     value: c4.large.2
+    #   - name: imageName
+    #     value: capi-flatcar-k8s-1.34.9

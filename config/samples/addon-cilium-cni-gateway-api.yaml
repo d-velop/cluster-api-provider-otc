@@ -1,0 +1,46 @@
+# Combined CNI + Gateway API CRDs delivery, for clusters that need Cilium's
+# Gateway API feature — selects label cni-gw: cilium, deliberately DISTINCT
+# from cni: cilium (the label the plain cilium-cni ClusterResourceSet
+# embedded in cluster-template*.yaml files selects), so a cluster using this
+# file is matched ONLY here, not also by that other CRS.
+#
+# FIXES a real race hit live 2026-07-16 (Act 9 rehearsal, first pass): with
+# cni: cilium matched by TWO SEPARATE ClusterResourceSets (the shared
+# "cilium-cni" one embedded in cluster-template*.yaml, and the standalone
+# "gateway-api-crds" one in addon-gateway-api-crds.yaml), CAPI's
+# ClusterResourceSet controller reconciles each independently with no
+# ordering guarantee between them. Whichever happens to reconcile first wins;
+# if Cilium's operator starts before the Gateway API CRDs land, it does a
+# one-shot scheme sync, fails, and never retries (see
+# addon-gateway-api-crds.yaml's own comment on that failure mode) — the
+# Gateway then never programs until someone notices and restarts the
+# operator by hand.
+#
+# A SINGLE ClusterResourceSet's `resources:` list, by contrast, is applied in
+# order (sequentially, not concurrently) by CAPI. Listing gateway-api-crds
+# before cilium-cni here removes the race entirely, deterministically, every
+# run — rather than leaving it to reconcile-timing chance.
+#
+# Reuses the SAME ConfigMaps (gateway-api-crds, cilium-cni) already created
+# for the standalone CRS objects (see those files' headers for how to render
+# each) — this is just a differently-ordered, differently-selected wrapper,
+# no new ConfigMap content.
+#
+# NOTE: Act 8's ClusterClass-based clusters still use the old standalone
+# cilium-cni + gateway-api-crds CRS pair and so still carry this same latent
+# race, unaddressed here (out of scope for the Act 9 fix this file is for).
+apiVersion: addons.cluster.x-k8s.io/v1beta1
+kind: ClusterResourceSet
+metadata:
+  name: cilium-cni-gateway-api
+  namespace: default
+spec:
+  clusterSelector:
+    matchLabels:
+      cni-gw: cilium
+  strategy: ApplyOnce
+  resources:
+    - name: gateway-api-crds
+      kind: ConfigMap
+    - name: cilium-cni
+      kind: ConfigMap

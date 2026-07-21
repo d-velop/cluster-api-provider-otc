@@ -1,0 +1,46 @@
+# Delivers the OTC cloud-controller-manager to any cluster labeled ccm=otc.
+# Two resources, both created out-of-band on the MANAGEMENT cluster:
+#
+#  1. ConfigMap otc-ccm  — the CCM manifests (SA/RBAC/DaemonSet), rendered from the
+#     Helm chart in the cloud-provider-otc repo (https://github.com/d-velop/cloud-provider-otc):
+#       helm template otc-ccm <cloud-provider-otc>/charts/otc-cloud-controller-manager \
+#         --namespace kube-system \
+#         --set image.repository=ghcr.io/d-velop/otc-cloud-controller-manager \
+#         --set image.tag=v0.33.3 > /tmp/otc-ccm.yaml
+#       kubectl create configmap otc-ccm -n default --from-file=otc-ccm.yaml=/tmp/otc-ccm.yaml
+#
+#  2. Secret otc-ccm-cloudconfig — a Secret whose data value is the MANIFEST of the
+#     workload-cluster cloud.conf Secret (CRS applies embedded manifests). Build it from
+#     the mgmt cluster's otc-credentials (see the repo README).
+#     ONLY NEEDED for clusters WITHOUT the automatic writer — i.e. a CCM chart
+#     older than 0.4.0, or a Cluster not labeled ccm: otc. For a ccm: otc
+#     Cluster on chart >=0.4.0, the OTCCluster controller writes
+#     kube-system/otc-cloud-config into the workload cluster itself once its
+#     control plane is reachable (see the README's External-mode section) —
+#     this Secret and CRS entry can be omitted entirely.
+#     IMPORTANT: a ClusterResourceSet Secret resource MUST have
+#       type: addons.cluster.x-k8s.io/resource-set
+#     A plain Opaque Secret makes CAPI reject the ENTIRE ResourceSet (not just this
+#     Secret), so the CCM ConfigMap above would never be applied either and nodes would
+#     stay tainted uninitialized. Create it with:
+#       kubectl create secret generic otc-ccm-cloudconfig -n default \
+#         --type=addons.cluster.x-k8s.io/resource-set \
+#         --from-file=cloud-config.yaml=/tmp/otc-cloud-config.yaml
+apiVersion: addons.cluster.x-k8s.io/v1beta1
+kind: ClusterResourceSet
+metadata:
+  name: otc-ccm
+  namespace: default
+spec:
+  clusterSelector:
+    matchLabels:
+      ccm: otc
+  strategy: ApplyOnce
+  resources:
+    - name: otc-ccm
+      kind: ConfigMap
+    # otc-ccm-cloudconfig (Secret) intentionally NOT listed: on chart >=0.4.0
+    # the OTCCluster controller writes kube-system/otc-cloud-config itself
+    # (see comment above). Listing a stale per-cluster Secret here would race
+    # the writer and could overwrite a fresh cloud.conf with another
+    # cluster's values. Re-add it ONLY for the legacy path described above.

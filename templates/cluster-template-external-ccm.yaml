@@ -1,0 +1,201 @@
+# clusterctl flavor template: external-ccm
+# Generate with:
+#   clusterctl generate cluster <name> --flavor external-ccm \
+#     --kubernetes-version v1.34.9 \
+#     --control-plane-machine-count 1 --worker-machine-count 1 | kubectl apply -f -
+# Requires the otc-credentials Secret in the target namespace (see README).
+# Required variables (set as env vars or in ~/.cluster-api/clusterctl.yaml),
+# example values:
+#   export OTC_AVAILABILITY_ZONE=eu-de-01
+#   export OTC_CONTROL_PLANE_MACHINE_FLAVOR=c3.large.2
+#   export OTC_IMAGE_ID=5e65b2e7-1237-4866-b1c1-5cbd5702ab57  # Standard_Ubuntu_22.04_latest in eu-de
+#   export OTC_NODE_MACHINE_FLAVOR=c3.large.2
+#   export OTC_REGION=eu-de
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: Cluster
+metadata:
+  name: ${CLUSTER_NAME}
+  labels:
+    cni: cilium   # selects the cilium-cni ClusterResourceSet
+    ccm: otc      # selects the otc-ccm ClusterResourceSet (CCM addon)
+    csi: otc      # selects the otc-csi ClusterResourceSet (CSI driver addon)
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks: ["10.244.0.0/16"]
+    services:
+      cidrBlocks: ["10.96.0.0/12"]
+  infrastructureRef:
+    apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+    kind: OTCCluster
+    name: ${CLUSTER_NAME}
+  controlPlaneRef:
+    apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+    kind: KubeadmControlPlane
+    name: ${CLUSTER_NAME}-cp
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: OTCCluster
+metadata:
+  name: ${CLUSTER_NAME}
+spec:
+  region: ${OTC_REGION}
+  # Availability zones to expose as CAPI failure domains. KCP and
+  # MachineDeployment spread machines across them. Omit for a single AZ.
+  # failureDomains:
+  #   - eu-de-01
+  #   - eu-de-02
+  #   - eu-de-03
+  network:
+    vpc:
+      cidr: "192.168.0.0/16"
+  identityRef:
+    name: otc-credentials
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+kind: KubeadmControlPlane
+metadata:
+  name: ${CLUSTER_NAME}-cp
+spec:
+  replicas: ${CONTROL_PLANE_MACHINE_COUNT}
+  version: ${KUBERNETES_VERSION}
+  machineTemplate:
+    infrastructureRef:
+      apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+      kind: OTCMachineTemplate
+      name: ${CLUSTER_NAME}-cp
+  kubeadmConfigSpec:
+    # cloud-provider=external: node is born tainted uninitialized; the OTC CCM
+    # (delivered via the otc-ccm ClusterResourceSet) initializes it.
+    clusterConfiguration:
+      apiServer: {}
+    # Explicit empty init/join config so KCP's rollout diff (filters.go) matches
+    # the bootstrap-generated KubeadmConfig, which kubeadm v1beta4 populates with
+    # these. Leaving them nil makes KCP see every CP machine as outdated and
+    # triggers a perpetual control-plane rollout.
+    initConfiguration: {}
+    joinConfiguration: {}
+    preKubeadmCommands:
+      # Strip OTC/Nova's DHCP-assigned ".novalocal" domain before kubelet starts, so the Node registers under the short instance name.
+      - hostnamectl set-hostname "$(hostname -s)"
+      - swapoff -a
+      - sed -i '/swap/s/^/#/' /etc/fstab
+      - modprobe br_netfilter overlay
+      - sysctl -w net.ipv4.ip_forward=1
+      - sysctl -w net.bridge.bridge-nf-call-iptables=1
+      - apt-get update
+      - DEBIAN_FRONTEND=noninteractive apt-get install -y containerd
+      - mkdir -p /etc/containerd
+      - containerd config default > /etc/containerd/config.toml
+      - sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+      - systemctl enable --now containerd
+      - mkdir -p /etc/apt/keyrings
+      - curl -fsSL https://pkgs.k8s.io/core:/stable:/$(echo ${KUBERNETES_VERSION} | cut -d. -f1,2)/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      - echo deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/$(echo ${KUBERNETES_VERSION} | cut -d. -f1,2)/deb/ / > /etc/apt/sources.list.d/kubernetes.list
+      - apt-get update
+      - DEBIAN_FRONTEND=noninteractive apt-get install -y kubelet kubeadm kubectl
+      - apt-mark hold kubelet kubeadm kubectl
+      # cloud-provider=external: node is born tainted uninitialized; the OTC CCM
+      # (delivered via the otc-ccm ClusterResourceSet) initializes it. providerID is
+      # set from the OTC metadata UUID BEFORE kubeadm starts kubelet, so the CCM
+      # resolves the node by its (tested) providerID path.
+      - 'IID=$(curl -sf http://169.254.169.254/openstack/latest/meta_data.json | python3 -c "import sys,json; print(json.load(sys.stdin)[\"uuid\"])") && printf ''KUBELET_EXTRA_ARGS="--cloud-provider=external --provider-id=otc:///%s"\n'' "$$IID" > /etc/default/kubelet'
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: OTCMachineTemplate
+metadata:
+  name: ${CLUSTER_NAME}-cp
+spec:
+  template:
+    spec:
+      flavor: ${OTC_CONTROL_PLANE_MACHINE_FLAVOR}
+      image:  # Standard_Ubuntu_22.04_latest in eu-de
+        id: ${OTC_IMAGE_ID}
+      availabilityZone: ${OTC_AVAILABILITY_ZONE}
+---
+# Worker pool — 1 worker.
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: MachineDeployment
+metadata:
+  name: ${CLUSTER_NAME}-md
+spec:
+  clusterName: ${CLUSTER_NAME}
+  replicas: ${WORKER_MACHINE_COUNT}
+  selector:
+    matchLabels: {}
+  template:
+    spec:
+      clusterName: ${CLUSTER_NAME}
+      version: ${KUBERNETES_VERSION}
+      bootstrap:
+        configRef:
+          apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+          kind: KubeadmConfigTemplate
+          name: ${CLUSTER_NAME}-md
+      infrastructureRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+        kind: OTCMachineTemplate
+        name: ${CLUSTER_NAME}-md
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: KubeadmConfigTemplate
+metadata:
+  name: ${CLUSTER_NAME}-md
+spec:
+  template:
+    spec:
+      joinConfiguration:
+        nodeRegistration: {}
+      preKubeadmCommands:
+        # Strip OTC/Nova's DHCP-assigned ".novalocal" domain before kubelet starts, so the Node registers under the short instance name.
+        - hostnamectl set-hostname "$(hostname -s)"
+        - swapoff -a
+        - sed -i '/swap/s/^/#/' /etc/fstab
+        - modprobe br_netfilter overlay
+        - sysctl -w net.ipv4.ip_forward=1
+        - sysctl -w net.bridge.bridge-nf-call-iptables=1
+        - apt-get update
+        - DEBIAN_FRONTEND=noninteractive apt-get install -y containerd
+        - mkdir -p /etc/containerd
+        - containerd config default > /etc/containerd/config.toml
+        - sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+        - systemctl enable --now containerd
+        - mkdir -p /etc/apt/keyrings
+        - curl -fsSL https://pkgs.k8s.io/core:/stable:/$(echo ${KUBERNETES_VERSION} | cut -d. -f1,2)/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+        - echo deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/$(echo ${KUBERNETES_VERSION} | cut -d. -f1,2)/deb/ / > /etc/apt/sources.list.d/kubernetes.list
+        - apt-get update
+        - DEBIAN_FRONTEND=noninteractive apt-get install -y kubelet kubeadm kubectl
+        - apt-mark hold kubelet kubeadm kubectl
+        # cloud-provider=external: node is born tainted uninitialized; the OTC CCM
+        # (delivered via the otc-ccm ClusterResourceSet) initializes it. providerID is
+        # set from the OTC metadata UUID BEFORE kubeadm starts kubelet, so the CCM
+        # resolves the node by its (tested) providerID path.
+        - 'IID=$(curl -sf http://169.254.169.254/openstack/latest/meta_data.json | python3 -c "import sys,json; print(json.load(sys.stdin)[\"uuid\"])") && printf ''KUBELET_EXTRA_ARGS="--cloud-provider=external --provider-id=otc:///%s"\n'' "$$IID" > /etc/default/kubelet'
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: OTCMachineTemplate
+metadata:
+  name: ${CLUSTER_NAME}-md
+spec:
+  template:
+    spec:
+      flavor: ${OTC_NODE_MACHINE_FLAVOR}
+      image:  # Standard_Ubuntu_22.04_latest in eu-de
+        id: ${OTC_IMAGE_ID}
+      availabilityZone: ${OTC_AVAILABILITY_ZONE}
+---
+# Auto-applies the cilium-cni ConfigMap to any cluster labeled cni=cilium.
+# The ConfigMap is created out-of-band from config/samples/addon-cilium-cni.yaml,
+# e.g.: kubectl create configmap cilium-cni --from-file=cilium.yaml=config/samples/addon-cilium-cni.yaml
+apiVersion: addons.cluster.x-k8s.io/v1beta1
+kind: ClusterResourceSet
+metadata:
+  name: cilium-cni
+spec:
+  clusterSelector:
+    matchLabels:
+      cni: cilium
+  strategy: ApplyOnce
+  resources:
+    - name: cilium-cni
+      kind: ConfigMap

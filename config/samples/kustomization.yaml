@@ -1,0 +1,11 @@
+## Append samples of your project ##
+resources:
+- infrastructure_v1beta1_otccluster.yaml
+- infrastructure_v1beta1_otcmachine.yaml
+- infrastructure_v1beta1_otcmachinetemplate.yaml
+# End-to-end samples (credentials + full clusters) live alongside these files
+# but are not part of this kustomization on purpose — they create real,
+# billable OTC resources: otc-credentials.yaml, the templates/ flavors,
+# clusterclass-otc-default.yaml, clusterclass-otc-ha.yaml, addon-*.yaml,
+# workers-autoscaler.yaml.
+# +kubebuilder:scaffold:manifestskustomizesamples

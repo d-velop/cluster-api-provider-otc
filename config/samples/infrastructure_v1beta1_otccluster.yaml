@@ -1,0 +1,11 @@
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: OTCCluster
+metadata:
+  labels:
+    app.kubernetes.io/name: cluster-api-provider-otc
+    app.kubernetes.io/managed-by: kustomize
+  name: otccluster-sample
+spec:
+  region: eu-de
+  identityRef:
+    name: otc-credentials  # Secret in the same namespace (see otc-credentials.yaml)

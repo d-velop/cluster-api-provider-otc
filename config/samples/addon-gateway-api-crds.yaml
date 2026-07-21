@@ -1,0 +1,31 @@
+# Delivers the Gateway API CRDs to any cluster labeled cni=cilium — required
+# before Cilium can serve Gateway API (config/samples/addon-cilium-cni.yaml is
+# rendered with gatewayAPI.enabled=true). Cilium 1.16 needs the v1.1.0
+# EXPERIMENTAL channel CRDs (a Gateway API issue requires them even for the
+# standard resources).
+#
+# Create the ConfigMap out-of-band on the MANAGEMENT cluster (like cilium-cni):
+#   V=v1.1.0
+#   curl -sL "https://github.com/kubernetes-sigs/gateway-api/releases/download/$V/experimental-install.yaml" \
+#     -o /tmp/gateway-api-crds.yaml
+#   kubectl create configmap gateway-api-crds -n default \
+#     --from-file=gateway-api-crds.yaml=/tmp/gateway-api-crds.yaml
+#
+# ORDERING CAVEAT: ClusterResourceSet (ApplyOnce) does not guarantee these CRDs
+# land before Cilium's operator starts. If Gateway API isn't active after
+# bring-up (no `cilium` GatewayClass, Gateway stuck), restart the operator so it
+# re-detects the CRDs:
+#   kubectl --kubeconfig <workload> -n kube-system rollout restart deploy/cilium-operator
+apiVersion: addons.cluster.x-k8s.io/v1beta1
+kind: ClusterResourceSet
+metadata:
+  name: gateway-api-crds
+  namespace: default
+spec:
+  clusterSelector:
+    matchLabels:
+      cni: cilium
+  strategy: ApplyOnce
+  resources:
+    - name: gateway-api-crds
+      kind: ConfigMap

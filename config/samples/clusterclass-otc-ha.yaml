@@ -1,0 +1,247 @@
+# Curated HA ClusterClass for OTC: shared-ELB control-plane endpoint with
+# 3-AZ spread (EIP mode has no multi-CP mechanism — see
+# docs/design/2026-06-23-control-plane-elb-design.md), Flatcar/Ignition,
+# eu-de. Additive alongside otc-default (clusterclass-otc-default.yaml),
+# which stays EIP+NAT, single control plane. Instances are stamped from
+# cluster-template-topology-ha.yaml. Requires the CLUSTER_TOPOLOGY feature
+# gate on CAPI core AND the Ignition bootstrap format gate
+# (CLUSTER_TOPOLOGY=true EXP_KUBEADM_BOOTSTRAP_FORMAT_IGNITION=true clusterctl init ...).
+# See docs/clusterclass.md.
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: OTCClusterTemplate
+metadata:
+  name: otc-ha-cluster
+  namespace: default
+spec:
+  template:
+    spec:
+      region: eu-de
+      # Spread control-plane nodes across AZs. KCP stamps each Machine a
+      # distinct failureDomain from this list; the OTCMachine reconcile turns
+      # that into the ECS instance's availability zone. Combined with the
+      # shared ELB below (not a single-node EIP), this is what makes the "HA"
+      # in this class real.
+      failureDomains:
+        - eu-de-01
+        - eu-de-02
+        - eu-de-03
+      network:
+        vpc:
+          cidr: "192.168.0.0/16"
+      controlPlaneLoadBalancer:
+        enabled: true
+        type: shared
+      identityRef:
+        name: otc-credentials
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+kind: KubeadmControlPlaneTemplate
+metadata:
+  name: otc-ha-control-plane
+  namespace: default
+spec:
+  template:
+    spec:
+      kubeadmConfigSpec:
+        # CABPK emits Ignition Config v3 instead of cloud-init. Required for
+        # Flatcar — its first-boot bootstrapper is Ignition.
+        format: ignition
+        # No cloud-provider=external: would taint the node uninitialized and
+        # require the OTC cloud-controller-manager (separate addon flavor).
+        clusterConfiguration:
+          apiServer: {}
+        # Explicit empty init/join config so KCP's rollout diff (filters.go)
+        # matches the bootstrap-generated KubeadmConfig, which kubeadm
+        # v1beta4 populates with these. Leaving them nil makes KCP see every
+        # CP machine as outdated and triggers a perpetual rollout.
+        initConfiguration: {}
+        joinConfiguration: {}
+        # No swapoff: Flatcar has no swap. No apt-get: kubelet/kubeadm/kubectl
+        # come from the systemd-sysext baked into the IMS image. containerd is
+        # already in Flatcar — we just enable it.
+        preKubeadmCommands:
+          # Strip OTC/Nova's DHCP-assigned ".novalocal" domain before kubelet starts, so the Node registers under the short instance name.
+          - hostnamectl set-hostname "$(hostname -s)"
+          - modprobe br_netfilter overlay
+          - sysctl -w net.ipv4.ip_forward=1
+          - sysctl -w net.bridge.bridge-nf-call-iptables=1
+          - systemctl enable --now containerd
+        postKubeadmCommands:
+          # Patch the node's spec.providerID so CAPI can match it to this
+          # Machine. OTC exposes the instance UUID via the OpenStack metadata
+          # service. grep/cut, not python3 — Flatcar's sysext bundles
+          # kubelet/kubeadm/kubectl but not a scripting language (live-tested
+          # 2026-07-09, see docs/BACKLOG.md's ClusterClass entry).
+          - 'IID=$(curl -sf http://169.254.169.254/openstack/latest/meta_data.json | grep -o "\"uuid\": *\"[^\"]*\"" | cut -d\" -f4) && for i in $(seq 1 60); do kubectl --kubeconfig /etc/kubernetes/admin.conf patch node $(hostname) -p "{\"spec\":{\"providerID\":\"otc:///${IID}\"}}" --type=merge && break; sleep 2; done'
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: OTCMachineTemplate
+metadata:
+  name: otc-ha-control-plane-machine
+  namespace: default
+spec:
+  template:
+    spec:
+      flavor: c3.large.2          # patched by variable controlPlaneFlavor
+      image:
+        name: capi-flatcar-k8s-1.34.9   # patched by variable imageName
+      # No availabilityZone: KCP spreads the 3 CP machines across the
+      # cluster's failureDomains (eu-de-01/02/03); the reconcile derives each
+      # instance's AZ from the assigned failure domain.
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: OTCMachineTemplate
+metadata:
+  name: otc-ha-worker-machine
+  namespace: default
+spec:
+  template:
+    spec:
+      flavor: c3.large.2          # patched by variable workerFlavor
+      image:
+        name: capi-flatcar-k8s-1.34.9   # patched by variable imageName
+      availabilityZone: eu-de-01
+      # Hard OTC anti-affinity within this pool (distinct physical hosts).
+      # The control-plane template above deliberately omits this — its HA
+      # comes from the AZ spread instead.
+      serverGroupPolicy: anti-affinity
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: KubeadmConfigTemplate
+metadata:
+  name: otc-ha-worker-bootstrap
+  namespace: default
+spec:
+  template:
+    spec:
+      # CABPK emits Ignition Config v3 instead of cloud-init (Flatcar).
+      format: ignition
+      preKubeadmCommands:
+        # Strip OTC/Nova's DHCP-assigned ".novalocal" domain before kubelet starts, so the Node registers under the short instance name.
+        - hostnamectl set-hostname "$(hostname -s)"
+        - modprobe br_netfilter overlay
+        - sysctl -w net.ipv4.ip_forward=1
+        - sysctl -w net.bridge.bridge-nf-call-iptables=1
+        - systemctl enable --now containerd
+      postKubeadmCommands:
+        # Workers use kubelet.conf (system:node:<name> identity can patch own
+        # node's providerID). grep/cut instead of python3 — see the
+        # control-plane block's comment.
+        - 'IID=$(curl -sf http://169.254.169.254/openstack/latest/meta_data.json | grep -o "\"uuid\": *\"[^\"]*\"" | cut -d\" -f4) && for i in $(seq 1 60); do kubectl --kubeconfig /etc/kubernetes/kubelet.conf patch node $(hostname) -p "{\"spec\":{\"providerID\":\"otc:///${IID}\"}}" --type=merge && break; sleep 2; done'
+---
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: ClusterClass
+metadata:
+  name: otc-ha
+  namespace: default
+spec:
+  infrastructure:
+    ref:
+      apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+      kind: OTCClusterTemplate
+      name: otc-ha-cluster
+  controlPlane:
+    ref:
+      apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+      kind: KubeadmControlPlaneTemplate
+      name: otc-ha-control-plane
+    machineInfrastructure:
+      ref:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+        kind: OTCMachineTemplate
+        name: otc-ha-control-plane-machine
+  workers:
+    machineDeployments:
+      - class: default-worker
+        template:
+          bootstrap:
+            ref:
+              apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+              kind: KubeadmConfigTemplate
+              name: otc-ha-worker-bootstrap
+          infrastructure:
+            ref:
+              apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+              kind: OTCMachineTemplate
+              name: otc-ha-worker-machine
+  variables:
+    - name: controlPlaneFlavor
+      required: false
+      schema:
+        openAPIV3Schema:
+          type: string
+          default: c3.large.2
+          description: ECS flavor for control-plane machines.
+    - name: workerFlavor
+      required: false
+      schema:
+        openAPIV3Schema:
+          type: string
+          default: c3.large.2
+          description: ECS flavor for default-worker machines.
+    - name: imageName
+      required: false
+      schema:
+        openAPIV3Schema:
+          type: string
+          default: capi-flatcar-k8s-1.34.9
+          description: >-
+            IMS image name (resolved to the newest active image with that
+            name) for all machines. Must be a Flatcar image with the
+            kubernetes sysext baked in (hack/flatcar-image +
+            hack/terraform/bootstrap) AND must match the cluster's
+            spec.topology.version — Flatcar bakes kubelet/kubeadm/kubectl
+            into the image itself, so a Kubernetes version change requires
+            changing this variable in lockstep (see docs/clusterclass.md's
+            upgrade walkthrough).
+  patches:
+    - name: controlPlaneFlavor
+      definitions:
+        - selector:
+            apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+            kind: OTCMachineTemplate
+            matchResources:
+              controlPlane: true
+          jsonPatches:
+            - op: replace
+              path: /spec/template/spec/flavor
+              valueFrom:
+                variable: controlPlaneFlavor
+    - name: workerFlavor
+      definitions:
+        - selector:
+            apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+            kind: OTCMachineTemplate
+            matchResources:
+              machineDeploymentClass:
+                names:
+                  - default-worker
+          jsonPatches:
+            - op: replace
+              path: /spec/template/spec/flavor
+              valueFrom:
+                variable: workerFlavor
+    - name: imageName
+      definitions:
+        - selector:
+            apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+            kind: OTCMachineTemplate
+            matchResources:
+              controlPlane: true
+          jsonPatches:
+            - op: replace
+              path: /spec/template/spec/image/name
+              valueFrom:
+                variable: imageName
+        - selector:
+            apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+            kind: OTCMachineTemplate
+            matchResources:
+              machineDeploymentClass:
+                names:
+                  - default-worker
+          jsonPatches:
+            - op: replace
+              path: /spec/template/spec/image/name
+              valueFrom:
+                variable: imageName

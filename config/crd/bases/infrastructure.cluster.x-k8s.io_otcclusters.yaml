@@ -1,0 +1,584 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  labels:
+    clusterctl.cluster.x-k8s.io/move: ""
+  name: otcclusters.infrastructure.cluster.x-k8s.io
+spec:
+  group: infrastructure.cluster.x-k8s.io
+  names:
+    categories:
+    - cluster-api
+    kind: OTCCluster
+    listKind: OTCClusterList
+    plural: otcclusters
+    shortNames:
+    - otcc
+    singular: otccluster
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - description: Owning CAPI Cluster
+      jsonPath: .metadata.labels['cluster\.x-k8s\.io/cluster-name']
+      name: Cluster
+      type: string
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    - jsonPath: .spec.controlPlaneEndpoint.host
+      name: Endpoint
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: OTCCluster is the Schema for the otcclusters API
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of OTCCluster
+            properties:
+              controlPlaneAllowedCIDRs:
+                description: |-
+                  ControlPlaneAllowedCIDRs restricts which source CIDRs may reach the
+                  Kubernetes API server (TCP 6443) through the default control-plane
+                  security group. Empty (the default) allows 0.0.0.0/0. Applied when the
+                  default security groups are created — changing it on a provisioned
+                  cluster has no effect — and ignored entirely when
+                  spec.network.securityGroups brings custom groups (those rules are the
+                  operator's). The OTC ELB health-probe rule (100.125.0.0/16) is kept
+                  independently in LB mode. Caveat: behind a shared ELB the filter is
+                  only effective when the listener preserves the client source IP;
+                  SNAT'd traffic arrives from the ELB range instead. CIDR syntax is
+                  validated at admission.
+                items:
+                  minLength: 1
+                  type: string
+                maxItems: 20
+                type: array
+              controlPlaneEndpoint:
+                description: ControlPlaneEndpoint represents the endpoint used to
+                  communicate with the control plane.
+                properties:
+                  host:
+                    description: Host is the hostname on which the API server is serving.
+                    type: string
+                  port:
+                    description: Port is the port on which the API server is serving.
+                    format: int32
+                    type: integer
+                required:
+                - host
+                - port
+                type: object
+              controlPlaneLoadBalancer:
+                description: |-
+                  ControlPlaneLoadBalancer optionally fronts the control plane with a
+                  load balancer (shared or dedicated ELB, per Type) instead of an EIP
+                  bound to a single CP node.
+                properties:
+                  availabilityZones:
+                    description: |-
+                      AvailabilityZones lists the OTC availability zones the ELB is spread
+                      across (maps to the ELB availability_zone_list). When empty, the AZ is
+                      derived from Spec.Region as "<region>-01".
+                    items:
+                      minLength: 1
+                      type: string
+                    type: array
+                  enabled:
+                    description: |-
+                      Enabled fronts the control plane with an ELB. When false (the default),
+                      the control-plane endpoint is an EIP associated directly to the
+                      control-plane node.
+                    type: boolean
+                  type:
+                    default: shared
+                    description: |-
+                      Type selects the OTC ELB billing model.
+                      "shared" provisions a shared ELB (OTC guaranteed=false, default).
+                      "dedicated" provisions a single-tenant ELB (OTC guaranteed=true).
+                      Type is immutable: the LB backend (shared v2 vs dedicated v3) is chosen at
+                      creation and cannot change afterward — the built LB's ID and the client
+                      used to manage/tear it down are backend-specific, so flipping Type on a
+                      live cluster would wedge the reconcile. Enforced by the OTCCluster
+                      webhook (and by OTCClusterTemplate's whole-spec immutability), NOT by a
+                      field-level CEL rule: this struct is embedded in the template's spec,
+                      where CEL cannot see the topology dry-run annotation and would break
+                      ClusterClass upgrades (the same trap e0ce4af fixed at template root).
+                    enum:
+                    - dedicated
+                    - shared
+                    type: string
+                type: object
+              failureDomains:
+                description: |-
+                  FailureDomains is the list of OTC availability zones (e.g.
+                  "eu-de-01","eu-de-02") to expose as CAPI failure domains. KCP and
+                  MachineDeployment spread machines across them. When empty, a single
+                  failure domain "<region>-01" is published (no spreading).
+                items:
+                  minLength: 1
+                  type: string
+                type: array
+              identityRef:
+                description: IdentityRef is a reference to an OTC identity (credentials)
+                  to use for this cluster
+                properties:
+                  name:
+                    description: |-
+                      Name is the name of the Secret containing the credentials, in the same
+                      namespace as the OTCCluster. Cross-namespace references are deliberately
+                      not supported: they would let any OTCCluster author read any Secret the
+                      controller can access (CAPO takes the same stance; CAPA gates sharing
+                      behind identity CRDs with allowedNamespaces).
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              network:
+                description: Network contains network configuration
+                properties:
+                  securityGroups:
+                    description: SecurityGroups defines security groups to use
+                    items:
+                      description: SecurityGroupSpec defines security group configuration
+                      properties:
+                        id:
+                          description: ID is the ID of an existing security group
+                          type: string
+                        name:
+                          description: Name is the security group name
+                          type: string
+                        rules:
+                          description: Rules defines security group rules
+                          items:
+                            description: SecurityGroupRule defines a security group
+                              rule
+                            properties:
+                              direction:
+                                description: Direction is the rule direction (ingress/egress)
+                                enum:
+                                - ingress
+                                - egress
+                                type: string
+                              portRangeMax:
+                                description: PortRangeMax is the maximum port
+                                format: int32
+                                type: integer
+                              portRangeMin:
+                                description: PortRangeMin is the minimum port
+                                format: int32
+                                type: integer
+                              protocol:
+                                description: Protocol is the IP protocol
+                                type: string
+                              remoteGroupID:
+                                description: |-
+                                  RemoteGroupID scopes the rule to traffic from another security group
+                                  instead of a CIDR. The literal value "self" is resolved to the security
+                                  group the rule belongs to, which is how node-to-node rules (etcd, kubelet)
+                                  are confined to the control-plane nodes.
+                                type: string
+                              remoteIPPrefix:
+                                description: |-
+                                  RemoteIPPrefix is the remote IP prefix (CIDR). Mutually exclusive with
+                                  RemoteGroupID; if both are set, RemoteGroupID wins.
+                                type: string
+                            required:
+                            - direction
+                            type: object
+                          type: array
+                      type: object
+                    type: array
+                  skipNATGateway:
+                    description: |-
+                      SkipNATGateway disables the cluster-scoped NAT gateway for outbound
+                      worker egress. Dev/test only — production workloads should rely on
+                      the gateway for shared egress. Useful when every worker has its own
+                      per-machine EIP via OTCMachine.Spec.FloatingIP=true, or when the
+                      OTC NAT service is unavailable.
+                    type: boolean
+                  subnets:
+                    description: Subnets defines the subnets to use. If empty, new
+                      subnets will be created.
+                    items:
+                      description: SubnetSpec defines subnet configuration
+                      properties:
+                        availabilityZone:
+                          description: AvailabilityZone is the AZ for this subnet
+                          type: string
+                        cidr:
+                          description: CIDR is the subnet CIDR
+                          type: string
+                        dns:
+                          description: |-
+                            DNS overrides the subnet's DNS resolvers (primary, secondary). Defaults
+                            to the OTC-internal resolvers (100.125.4.25 / 100.125.129.199), which
+                            per OTC docs are the same in all regions. Set this for custom-DNS or
+                            air-gapped setups.
+                          items:
+                            type: string
+                          maxItems: 2
+                          type: array
+                        id:
+                          description: ID is the ID of an existing subnet
+                          type: string
+                        name:
+                          description: Name is the subnet name
+                          type: string
+                      type: object
+                    type: array
+                  vpc:
+                    description: VPC defines VPC configuration. If empty, a new VPC
+                      will be created.
+                    properties:
+                      cidr:
+                        default: 192.168.0.0/16
+                        description: CIDR is the CIDR block for the VPC
+                        type: string
+                      id:
+                        description: ID is the ID of an existing VPC to use
+                        type: string
+                      name:
+                        description: Name is the name of the VPC. Used for creation
+                          or lookup.
+                        type: string
+                    type: object
+                type: object
+              region:
+                description: Region is the OTC region (e.g., "eu-de")
+                type: string
+              sshKeyName:
+                description: |-
+                  SSHKeyName references a pre-existing OTC keypair (by name, in the
+                  cluster's project) to inject into all machines. When set, the provider
+                  neither generates a keypair nor writes the <cluster>-ssh-private-key
+                  Secret, and teardown leaves the keypair alone (it is user-owned; the
+                  user also holds the private key). When empty (the default), a keypair
+                  is generated per cluster and its private key stored in the Secret.
+                  The referenced keypair must exist or machine creation fails.
+                minLength: 1
+                type: string
+            required:
+            - region
+            type: object
+          status:
+            description: status defines the observed state of OTCCluster
+            properties:
+              ccmConfigCredentialsRevision:
+                description: |-
+                  CCMConfigCredentialsRevision is the resourceVersion of the credentials
+                  Secret the CCM's cloud.conf was last rendered from. A credential
+                  rotation changes the Secret's resourceVersion, which re-opens the
+                  otherwise condition-gated CCM config write so the new AK/SK propagate
+                  into the workload cluster.
+                type: string
+              conditions:
+                description: Conditions represent the current state of the cluster
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              csiConfigCredentialsRevision:
+                description: |-
+                  CSIConfigCredentialsRevision is the resourceVersion of the credentials
+                  Secret the CSI driver's cloud.conf was last rendered from; same
+                  rotation-driven re-sync semantics as CCMConfigCredentialsRevision.
+                type: string
+              failureDomains:
+                additionalProperties:
+                  description: FailureDomain represents an OTC availability zone
+                  properties:
+                    controlPlane:
+                      description: ControlPlane determines if this is a suitable failure
+                        domain for control plane machines
+                      type: boolean
+                  type: object
+                description: FailureDomains contains the failure domains for machines
+                type: object
+              failureMessage:
+                description: FailureMessage is the human-readable detail for FailureReason.
+                type: string
+              failureReason:
+                description: |-
+                  FailureReason is set to a terminal ClusterStatusError when cluster
+                  infrastructure provisioning failed in a way reconciliation cannot
+                  recover from (set-once; delete the OTCCluster to retry). Transient
+                  OTC API errors never set it.
+                type: string
+              loadBalancerID:
+                description: LoadBalancerID is the ID of the control plane load balancer
+                type: string
+              network:
+                description: Network contains network resource IDs
+                properties:
+                  controlPlaneFIP:
+                    description: |-
+                      ControlPlaneFIP is the cluster-scoped Elastic IP fronting the control plane
+                      API endpoint. Allocated by the controller when reconciling the OTCCluster.
+                    properties:
+                      address:
+                        description: Address is the public IP address (e.g. 80.158.x.y).
+                        type: string
+                      id:
+                        description: ID is the OTC EIP UUID.
+                        type: string
+                    type: object
+                  controlPlaneLoadBalancer:
+                    description: |-
+                      ControlPlaneLoadBalancer records the load balancer (shared or dedicated
+                      ELB) fronting the control plane, when
+                      Spec.ControlPlaneLoadBalancer.Enabled is set.
+                    properties:
+                      creationAttemptedAt:
+                        description: |-
+                          CreationAttemptedAt records when the controller first persisted this LB's
+                          ID (created or adopted). It anchors the provisioning timeout: an LB that
+                          never leaves PENDING_CREATE/PENDING_UPDATE within lbProvisioningTimeout is
+                          treated as definitively stuck, flipping ControlPlaneLoadBalancerReady=False
+                          instead of requeuing forever.
+                        format: date-time
+                        type: string
+                      id:
+                        type: string
+                      listenerID:
+                        type: string
+                      monitorID:
+                        type: string
+                      poolID:
+                        type: string
+                      type:
+                        description: |-
+                          Type records which LB backend created this LB ("shared" = Neutron LBaaS v2,
+                          "dedicated" = ELB v3), so members and teardown use the matching client.
+                        enum:
+                        - dedicated
+                        - shared
+                        type: string
+                      vipAddress:
+                        type: string
+                      vipPortID:
+                        type: string
+                    type: object
+                  natGateway:
+                    description: |-
+                      NATGateway is the cluster-scoped OTC NAT gateway providing outbound
+                      internet egress for worker subnets.
+                    properties:
+                      creationAttemptedAt:
+                        description: |-
+                          CreationAttemptedAt records the first time the controller invoked
+                          CreateNATGateway. While set, the controller only ever calls
+                          FindNATGatewayByName — never CreateNATGateway — so a transient OTC
+                          failure during the original create cannot produce duplicate orphans.
+                          Also used as the start of the 10-minute provisioning timeout that
+                          flips NATGatewayReady=False on PENDING_CREATE that never resolves.
+                        format: date-time
+                        type: string
+                      eip:
+                        description: |-
+                          EIP is the dedicated Elastic IP backing the SNAT rule. Distinct from
+                          the control plane EIP (a SNAT rule pins its EIP). Nil until allocated
+                          (a pointer, like its sibling NetworkStatus.ControlPlaneFIP — nil means
+                          not-yet, matching the one-field-at-a-time populate order above).
+                        properties:
+                          address:
+                            description: Address is the public IP address (e.g. 80.158.x.y).
+                            type: string
+                          id:
+                            description: ID is the OTC EIP UUID.
+                            type: string
+                        type: object
+                      gatewaySubnetID:
+                        description: |-
+                          GatewaySubnetID is the ID of the dedicated small (/28) subnet used as the
+                          NAT gateway's InternalNetworkID. A separate subnet avoids OTC's
+                          NetworkHasNatGateway rejection that persists after stuck PENDING_CREATE
+                          gateways leave ghost state on the worker subnet.
+                        type: string
+                      id:
+                        description: ID is the OTC NAT gateway UUID.
+                        type: string
+                      snatRuleID:
+                        description: SNATRuleID is the OTC SNAT rule UUID.
+                        type: string
+                    type: object
+                  securityGroups:
+                    description: |-
+                      SecurityGroups contains the reconciled security groups (same spec-type
+                      reuse as Subnets above).
+                    items:
+                      description: SecurityGroupSpec defines security group configuration
+                      properties:
+                        id:
+                          description: ID is the ID of an existing security group
+                          type: string
+                        name:
+                          description: Name is the security group name
+                          type: string
+                        rules:
+                          description: Rules defines security group rules
+                          items:
+                            description: SecurityGroupRule defines a security group
+                              rule
+                            properties:
+                              direction:
+                                description: Direction is the rule direction (ingress/egress)
+                                enum:
+                                - ingress
+                                - egress
+                                type: string
+                              portRangeMax:
+                                description: PortRangeMax is the maximum port
+                                format: int32
+                                type: integer
+                              portRangeMin:
+                                description: PortRangeMin is the minimum port
+                                format: int32
+                                type: integer
+                              protocol:
+                                description: Protocol is the IP protocol
+                                type: string
+                              remoteGroupID:
+                                description: |-
+                                  RemoteGroupID scopes the rule to traffic from another security group
+                                  instead of a CIDR. The literal value "self" is resolved to the security
+                                  group the rule belongs to, which is how node-to-node rules (etcd, kubelet)
+                                  are confined to the control-plane nodes.
+                                type: string
+                              remoteIPPrefix:
+                                description: |-
+                                  RemoteIPPrefix is the remote IP prefix (CIDR). Mutually exclusive with
+                                  RemoteGroupID; if both are set, RemoteGroupID wins.
+                                type: string
+                            required:
+                            - direction
+                            type: object
+                          type: array
+                      type: object
+                    type: array
+                  subnets:
+                    description: |-
+                      Subnets contains the reconciled subnets. Reuses the spec type
+                      (deliberately — the reconciled record IS the resolved spec, IDs filled
+                      in); spec-only field docs like "if empty, new subnets will be created"
+                      do not apply here.
+                    items:
+                      description: SubnetSpec defines subnet configuration
+                      properties:
+                        availabilityZone:
+                          description: AvailabilityZone is the AZ for this subnet
+                          type: string
+                        cidr:
+                          description: CIDR is the subnet CIDR
+                          type: string
+                        dns:
+                          description: |-
+                            DNS overrides the subnet's DNS resolvers (primary, secondary). Defaults
+                            to the OTC-internal resolvers (100.125.4.25 / 100.125.129.199), which
+                            per OTC docs are the same in all regions. Set this for custom-DNS or
+                            air-gapped setups.
+                          items:
+                            type: string
+                          maxItems: 2
+                          type: array
+                        id:
+                          description: ID is the ID of an existing subnet
+                          type: string
+                        name:
+                          description: Name is the subnet name
+                          type: string
+                      type: object
+                    type: array
+                  vpcID:
+                    description: VPCID is the ID of the VPC
+                    type: string
+                type: object
+              ready:
+                description: Ready indicates the infrastructure is ready
+                type: boolean
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

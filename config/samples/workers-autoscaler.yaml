@@ -1,0 +1,73 @@
+# Autoscaling worker pool for cluster-autoscaler's `clusterapi` provider.
+# Apply ALONGSIDE an existing cluster (here: cluster-template-flatcar.yaml,
+# clusterName test-otc-cp-flatcar). cluster-autoscaler adjusts spec.replicas
+# via the MachineDeployment scale subresource — the provider needs no code.
+# See docs/autoscaling.md for deploying cluster-autoscaler + RBAC.
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: MachineDeployment
+metadata:
+  name: test-otc-autoscale-md
+  namespace: default
+  annotations:
+    # Bounds (ALWAYS required). The autoscaler will not scale outside these.
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-min-size: "1"
+    cluster.x-k8s.io/cluster-api-autoscaler-node-group-max-size: "5"
+    # Scale-from-zero capacity is populated automatically: the provider
+    # resolves the OTCMachineTemplate's ECS flavor into status.capacity
+    # (see docs/autoscaling.md). The capacity.* annotations are optional
+    # OVERRIDES only (annotations win over status.capacity):
+    # capacity.cluster-autoscaler.kubernetes.io/cpu: "2"
+    # capacity.cluster-autoscaler.kubernetes.io/memory: "4G"
+spec:
+  clusterName: test-otc-cp-flatcar
+  # NOTE: spec.replicas is intentionally omitted so cluster-autoscaler is the
+  # sole writer of the replica count. Do not add it back.
+  selector:
+    matchLabels: {}
+  template:
+    spec:
+      clusterName: test-otc-cp-flatcar
+      version: v1.34.9
+      bootstrap:
+        configRef:
+          apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+          kind: KubeadmConfigTemplate
+          name: test-otc-autoscale-md
+      infrastructureRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+        kind: OTCMachineTemplate
+        name: test-otc-autoscale-md
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: KubeadmConfigTemplate
+metadata:
+  name: test-otc-autoscale-md
+  namespace: default
+spec:
+  template:
+    spec:
+      format: ignition
+      preKubeadmCommands:
+        # Strip OTC/Nova's DHCP-assigned ".novalocal" domain before kubelet starts, so the Node registers under the short instance name.
+        - hostnamectl set-hostname "$(hostname -s)"
+        - modprobe br_netfilter overlay
+        - sysctl -w net.ipv4.ip_forward=1
+        - sysctl -w net.bridge.bridge-nf-call-iptables=1
+        - systemctl enable --now containerd
+        - "INSTANCE_ID=$(curl -sf http://169.254.169.254/openstack/latest/meta_data.json | python3 -c \"import sys,json; print(json.load(sys.stdin)['uuid'])\") && python3 -c \"import sys; iid=sys.argv[1]; f=open('/etc/kubeadm.yml'); c=f.read(); f.close(); c=c.replace('  taints: null\\n', '  taints: null\\n  kubeletExtraArgs:\\n  - name: provider-id\\n    value: otc:///'+iid+'\\n'); f=open('/etc/kubeadm.yml','w'); f.write(c); f.close()\" \"$INSTANCE_ID\""
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: OTCMachineTemplate
+metadata:
+  name: test-otc-autoscale-md
+  namespace: default
+spec:
+  template:
+    spec:
+      flavor: c3.large.2
+      image:
+        name: capi-flatcar-k8s-1.34.9
+      availabilityZone: eu-de-01
+      # Optional: distinct hosts per worker (interacts with max-size — a hard
+      # anti-affinity group cannot exceed the number of available hosts).
+      serverGroupPolicy: anti-affinity
