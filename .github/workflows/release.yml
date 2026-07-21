@@ -1,0 +1,51 @@
+name: Release
+
+# Runs on every version tag: builds and pushes the controller image to GHCR
+# (GITHUB_TOKEN only — no cloud credentials), regenerates the clusterctl
+# artifacts for exactly the tagged commit, and creates the GitHub Release
+# with those artifacts attached.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the release + upload assets
+  packages: write # push the image to GHCR
+
+jobs:
+  release:
+    name: Build image + publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        run: |
+          make docker-build docker-push IMG=ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+
+      - name: Generate clusterctl release artifacts
+        run: |
+          make release-manifests IMG=ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+
+      - name: Create GitHub release with artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" --clobber out/*
