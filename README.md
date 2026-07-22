@@ -9,148 +9,116 @@ Infrastructure provider for Open Telekom Cloud.
 > compatibility guarantees, and no maintenance commitments. Use at your own
 > risk.
 
-## Setup
+## Quick Start
 
-```bash
-# Management cluster
-k3d cluster create capi-mgmt --api-port 6550
-clusterctl init   # also installs cert-manager (required by the provider's webhooks)
-# For Flatcar/Ignition node images, init with the feature gate instead:
-#   EXP_KUBEADM_BOOTSTRAP_FORMAT_IGNITION=true clusterctl init
+Everything installs from this repo's public resources — no clone, no build.
+You need: a management cluster (any local one works, e.g.
+`k3d cluster create capi-mgmt`), [`clusterctl`](https://cluster-api.sigs.k8s.io/user/quick-start#install-clusterctl)
+≥ v1.11, `kubectl`, and OTC AK/SK credentials.
 
-# Build and deploy (dev loop — installs into namespace capotc-system)
-make docker-build IMG=localhost/cluster-api-provider-otc:dev
-k3d image import localhost/cluster-api-provider-otc:dev -c capi-mgmt
-make deploy IMG=localhost/cluster-api-provider-otc:dev
+> [!CAUTION]
+> Creating a workload cluster provisions **real OTC resources (ECS, EIP,
+> NAT, ELB) that cost money** until the cluster is deleted.
+
+**1. Install the provider** — register it once in
+`~/.cluster-api/clusterctl.yaml` (the name `otc` is not in clusterctl's
+built-in registry):
+
+```yaml
+providers:
+  - name: otc
+    url: https://github.com/d-velop/cluster-api-provider-otc/releases/v0.1.0/infrastructure-components.yaml
+    type: InfrastructureProvider
 ```
 
-> **cert-manager is required.** The provider's validating webhooks
-> (`OTCCluster`, `OTCMachine`) use a cert-manager-issued serving cert with CA
-> injection. `clusterctl init` installs cert-manager automatically. For a bare
-> `make deploy`/manual install, install cert-manager first and wait for it to be
-> Ready — otherwise the `Certificate`/`ValidatingWebhookConfiguration` apply
-> fails with `failed calling webhook`.
-
-## Install via clusterctl
-
-The provider ships clusterctl release artifacts (`make release-manifests` →
-`out/metadata.yaml` + `out/infrastructure-components.yaml`). Until a tagged
-release exists, install from a local overrides directory:
-
 ```bash
-# 1. Generate artifacts (IMG must be an image the mgmt cluster can pull)
-make release-manifests IMG=localhost/cluster-api-provider-otc:dev
-
-# 2. Drop them into the clusterctl overrides layout
-mkdir -p ~/.cluster-api/overrides/infrastructure-otc/v0.1.0
-cp out/metadata.yaml out/infrastructure-components.yaml \
-   ~/.cluster-api/overrides/infrastructure-otc/v0.1.0/
-
-# 3. Register the provider in ~/.cluster-api/clusterctl.yaml
-#    providers:
-#      - name: otc
-#        url: ~/.cluster-api/overrides/infrastructure-otc/v0.1.0/infrastructure-components.yaml
-#        type: InfrastructureProvider
-
-# 4. Install
 clusterctl init --infrastructure otc:v0.1.0
+# installs cert-manager + CAPI core + this provider (namespace capotc-system)
 ```
 
-### Flavor templates
-
-`templates/` ships clusterctl flavor templates (also copied into `out/` as
-release assets): `default`, `elb`, `elb-ha`, `external-ccm`, `flatcar`,
-`topology`, `topology-ha`. With the provider installed (and, for the local
-overrides path, the templates copied next to `infrastructure-components.yaml`
-in the overrides directory):
+**2. Create the credentials Secret**, in the namespace where the cluster
+will live (cross-namespace `identityRef` is not supported):
 
 ```bash
-export OTC_REGION=eu-de
-export OTC_CONTROL_PLANE_MACHINE_FLAVOR=c3.large.2
-export OTC_NODE_MACHINE_FLAVOR=c3.large.2
-export OTC_AVAILABILITY_ZONE=eu-de-01
-export OTC_IMAGE_ID=5e65b2e7-1237-4866-b1c1-5cbd5702ab57  # Standard_Ubuntu_22.04_latest in eu-de
-
-clusterctl generate cluster my-cluster --flavor elb-ha \
-  --kubernetes-version v1.34.9 \
-  --control-plane-machine-count 3 --worker-machine-count 1 | kubectl apply -f -
-```
-
-The OTC-specific variables are required (clusterctl errors listing any that
-are missing; they can also live in `~/.cluster-api/clusterctl.yaml`). Each
-template's header comment lists its exact set — the flatcar flavor takes
-`OTC_FLATCAR_IMAGE_NAME` (version-coupled: must match `--kubernetes-version`)
-instead of `OTC_IMAGE_ID`. The `topology`/`topology-ha` flavors take no OTC
-variables at all (knobs live in the ClusterClass); they need their
-ClusterClass applied first (`clusterclass-otc-default.yaml` /
-`clusterclass-otc-ha.yaml`, shipped alongside the templates) and
-`CLUSTER_TOPOLOGY=true` on CAPI core. Each cluster needs the
-`otc-credentials` Secret in its namespace (see Quick Start).
-
-### Real release
-
-For an install that doesn't rely on local overrides:
-
-1. **Push the controller image to a registry the mgmt cluster can pull**:
-   ```bash
-   REG=<your-registry>/cluster-api-provider-otc
-   make docker-build docker-push IMG=$REG:v0.1.0
-   make release-manifests IMG=$REG:v0.1.0
-   ```
-   (`localhost/...:dev` only works for a local k3d that imported the image.)
-2. **Tag and create a GitHub release** `v0.1.0`, attaching `out/metadata.yaml`
-   and `out/infrastructure-components.yaml` as release assets:
-   ```bash
-   git tag -a v0.1.0 -m "infrastructure-otc v0.1.0"
-   git push origin v0.1.0
-   # then create the release + upload the two files as assets
-   ```
-3. **Point clusterctl at the release assets** in `~/.cluster-api/clusterctl.yaml`:
-   ```yaml
-   providers:
-     - name: otc
-       url: https://github.com/d-velop/cluster-api-provider-otc/releases/v0.1.0/infrastructure-components.yaml
-       type: InfrastructureProvider
-   ```
-   (clusterctl fetches `metadata.yaml` from the same release path.) Then
-   `clusterctl init --infrastructure otc:v0.1.0`.
-
-## Usage
-
-```bash
-# Create credentials, in the same namespace as the OTCCluster that references
-# them (cross-namespace identityRef is not supported). The move label is
-# needed for `clusterctl move`: standalone Secrets are outside the CAPI
-# ownership graph and are only pivoted when carrying it.
 kubectl create secret generic otc-credentials \
   --from-literal=accessKey=YOUR_AK \
   --from-literal=secretKey=YOUR_SK \
   --from-literal=domainName=OTC-EU-DE-XXXXX
+# The move label keeps the Secret pivotable by `clusterctl move`:
 kubectl label secret otc-credentials clusterctl.cluster.x-k8s.io/move=""
-
-# Package the Cilium manifest as a ConfigMap on the management cluster. The
-# ClusterResourceSet in the cluster template applies its contents to the
-# workload cluster — the manifest is never applied to the management cluster
-# itself.
-kubectl create configmap cilium-cni --from-file=cilium.yaml=config/samples/addon-cilium-cni.yaml
-
-# Create a full cluster: 1 control-plane + 1 worker + cilium via
-# ClusterResourceSet (WARNING: creates real OTC resources, costs money!)
-. hack/dev-env.sh   # OTC_* defaults for the flavor templates
-clusterctl generate cluster test-otc-cp --from templates/cluster-template.yaml \
-  --kubernetes-version v1.34.9 --worker-machine-count 1 | kubectl apply -f -
 ```
 
-Available flavors (`templates/`, the single source — see "Flavor templates"
-above): `cluster-template.yaml` (default: EIP control plane + NAT + 1
-worker), `-elb` (shared-ELB-fronted CP), `-elb-ha` (3 CP across 3 AZs),
-`-flatcar` (Flatcar/Ignition node image), `-external-ccm` (external
-cloud-provider + OTC CCM), `-topology` (ClusterClass instance — apply
-`config/samples/clusterclass-otc-default.yaml` first), `-topology-ha`
-(HA ClusterClass instance — apply `clusterclass-otc-ha.yaml` first; see
-[`docs/clusterclass.md`](docs/clusterclass.md)). Add-ons stay in
-`config/samples/`: `addon-cilium-cni.yaml`, `addon-otc-ccm.yaml`,
-`addon-otc-csi.yaml`, `workers-autoscaler.yaml`.
+**3. Package the Cilium CNI manifest** as a ConfigMap on the management
+cluster (a `ClusterResourceSet` applies it to the workload cluster; it is
+never applied to the management cluster itself):
+
+```bash
+curl -fsSLo cilium.yaml https://raw.githubusercontent.com/d-velop/cluster-api-provider-otc/v0.1.0/config/samples/addon-cilium-cni.yaml
+kubectl create configmap cilium-cni --from-file=cilium.yaml
+```
+
+**4. Create the cluster** with the default flavor (EIP-fronted control
+plane + NAT gateway + 1 worker):
+
+```bash
+export OTC_REGION=eu-de
+export OTC_AVAILABILITY_ZONE=eu-de-01
+export OTC_CONTROL_PLANE_MACHINE_FLAVOR=c3.large.2
+export OTC_NODE_MACHINE_FLAVOR=c3.large.2
+export OTC_IMAGE_ID=5e65b2e7-1237-4866-b1c1-5cbd5702ab57  # Standard_Ubuntu_22.04_latest in eu-de
+
+clusterctl generate cluster my-cluster --infrastructure otc:v0.1.0 \
+  --kubernetes-version v1.34.9 \
+  --control-plane-machine-count 1 --worker-machine-count 1 | kubectl apply -f -
+```
+
+**5. Watch it come up** (~10 minutes to Ready), then use it:
+
+```bash
+clusterctl describe cluster my-cluster
+kubectl get secret my-cluster-kubeconfig -o jsonpath='{.data.value}' | base64 -d > my-cluster.kubeconfig
+KUBECONFIG=my-cluster.kubeconfig kubectl get nodes
+```
+
+**6. Clean up** — this deletes the OTC resources the provider created:
+
+```bash
+# If the OTC CCM runs in the cluster: delete type=LoadBalancer Services
+# FIRST — the CCM must remove the ELBs it created; this provider doesn't
+# know about them.
+kubectl delete cluster my-cluster
+```
+
+Verify in the OTC console that everything is gone.
+
+## Flavors
+
+All flavor templates ship as release assets, so
+`clusterctl generate cluster --flavor <name>` works directly:
+
+| Flavor | Shape |
+|---|---|
+| *(default)* | EIP control plane + NAT + workers |
+| `elb` | shared-ELB-fronted control plane |
+| `elb-ha` | 3 control planes across 3 AZs behind a shared ELB |
+| `external-ccm` | `cloud-provider=external` + OTC CCM (see below) |
+| `flatcar` | Flatcar/Ignition node image |
+| `topology` / `topology-ha` | ClusterClass instances (see below) |
+
+Each template's header comment lists its exact required `OTC_*` variables
+(clusterctl errors listing any that are missing; they can also live in
+`~/.cluster-api/clusterctl.yaml`). Notes:
+
+- `flatcar` takes `OTC_FLATCAR_IMAGE_NAME` (version-coupled: must match
+  `--kubernetes-version`) instead of `OTC_IMAGE_ID`, and needs the provider
+  initialized with `EXP_KUBEADM_BOOTSTRAP_FORMAT_IGNITION=true clusterctl init`.
+- `topology`/`topology-ha` take no OTC variables at all (knobs live in the
+  ClusterClass). Apply their ClusterClass first
+  (`clusterclass-otc-default.yaml` / `clusterclass-otc-ha.yaml`, shipped as
+  release assets) and enable `CLUSTER_TOPOLOGY=true` on CAPI core. See
+  [`docs/clusterclass.md`](docs/clusterclass.md).
+- Every cluster needs the `otc-credentials` Secret in its namespace
+  (Quick Start step 2).
 
 ## Security groups
 
@@ -188,21 +156,11 @@ A `ServiceMonitor` (`config/prometheus`) is provided but **opt-in**: uncomment t
 `PROMETHEUS` sections in `config/default/kustomization.yaml`. It requires the
 prometheus-operator CRDs.
 
-## Cleanup
-
-```bash
-# External-mode clusters: delete type=LoadBalancer Services FIRST — the CCM
-# must remove the ELBs it created; this provider doesn't know about them.
-kubectl delete cluster test-otc-cp   # the Cluster name from cluster-template.yaml
-```
-
-Verify resources deleted in OTC console.
-
 ## External-mode (OTC CCM) flavor
 
-The `external-ccm` flavor (`templates/cluster-template-external-ccm.yaml`) is a
-`cloud-provider=external` variant of the default flavor: nodes are provisioned tainted
-`uninitialized`, and the OTC cloud-controller-manager (from the sibling
+The `external-ccm` flavor is a `cloud-provider=external` variant of the
+default flavor: nodes are provisioned tainted `uninitialized`, and the OTC
+cloud-controller-manager (from the sibling
 [`cloud-provider-otc`](https://github.com/d-velop/cloud-provider-otc) repo) initializes them instead of the in-tree/no-op path.
 providerID is written to `/etc/default/kubelet` (`KUBELET_EXTRA_ARGS`) from the
 OTC instance metadata before kubelet starts, so the CCM resolves the node via
@@ -210,7 +168,7 @@ its providerID.
 
 The CCM addon is delivered via `config/samples/addon-otc-ccm.yaml`, a
 `ClusterResourceSet` selecting `ccm: otc` (the label set on the `Cluster` in
-the external-flavor sample).
+the external-ccm flavor).
 
 With the CCM running, `Service type=LoadBalancer` works: the CCM provisions
 an OTC ELB + EIP per Service and removes them when the Service is deleted
@@ -240,9 +198,9 @@ without the label, still need the manual Secret described in
 `config/samples/addon-otc-ccm.yaml`.)
 
 ```bash
-kubectl apply -f config/samples/addon-otc-ccm.yaml
-. hack/dev-env.sh
-clusterctl generate cluster test-otc-ccm --from templates/cluster-template-external-ccm.yaml \
+kubectl apply -f https://raw.githubusercontent.com/d-velop/cluster-api-provider-otc/v0.1.0/config/samples/addon-otc-ccm.yaml
+# with the OTC_* variables from Quick Start step 4:
+clusterctl generate cluster my-ccm-cluster --infrastructure otc:v0.1.0 --flavor external-ccm \
   --kubernetes-version v1.34.9 --worker-machine-count 1 | kubectl apply -f -
 ```
 
@@ -250,7 +208,7 @@ clusterctl generate cluster test-otc-ccm --from templates/cluster-template-exter
 
 The OTC-native CSI driver (sibling [`csi-driver-otc`](https://github.com/d-velop/csi-driver-otc) repo) is delivered the same
 way as the CCM: `config/samples/addon-otc-csi.yaml`, a `ClusterResourceSet`
-selecting `csi: otc` (also set on the `Cluster` in the external-flavor sample —
+selecting `csi: otc` (also set on the `Cluster` in the external-ccm flavor —
 it needs no `cloud-provider=external` node bootstrap of its own, so it works on
 any cluster, but ships alongside the CCM in the sample since both need the same
 `otc-credentials` principal).
@@ -269,8 +227,75 @@ volume. See [`csi-driver-otc`](https://github.com/d-velop/csi-driver-otc)'s READ
 cost real live-debugging time to find.
 
 ```bash
-kubectl apply -f config/samples/addon-otc-csi.yaml
+kubectl apply -f https://raw.githubusercontent.com/d-velop/cluster-api-provider-otc/v0.1.0/config/samples/addon-otc-csi.yaml
+```
+
+## Development
+
+Everything below is only relevant when working on the provider itself.
+
+### Dev loop (local image into a k3d management cluster)
+
+```bash
+k3d cluster create capi-mgmt --api-port 6550
+clusterctl init   # CAPI core + cert-manager; no infrastructure provider
+
+make docker-build IMG=localhost/cluster-api-provider-otc:dev
+k3d image import localhost/cluster-api-provider-otc:dev -c capi-mgmt
+make deploy IMG=localhost/cluster-api-provider-otc:dev   # installs into capotc-system
+```
+
+> **cert-manager is required.** The provider's validating webhooks
+> (`OTCCluster`, `OTCMachine`) use a cert-manager-issued serving cert with CA
+> injection. `clusterctl init` installs cert-manager automatically. For a bare
+> `make deploy`/manual install, install cert-manager first and wait for it to be
+> Ready — otherwise the `Certificate`/`ValidatingWebhookConfiguration` apply
+> fails with `failed calling webhook`.
+
+Cluster shapes live in `templates/` (the single source; flavor templates
+copied into releases). Add-ons stay in `config/samples/`:
+`addon-cilium-cni.yaml`, `addon-otc-ccm.yaml`, `addon-otc-csi.yaml`,
+`workers-autoscaler.yaml`. `hack/dev-env.sh` exports the `OTC_*` defaults
+used throughout this README:
+
+```bash
 . hack/dev-env.sh
-clusterctl generate cluster test-otc-ccm --from templates/cluster-template-external-ccm.yaml \
+clusterctl generate cluster test-otc-cp --from templates/cluster-template.yaml \
   --kubernetes-version v1.34.9 --worker-machine-count 1 | kubectl apply -f -
+```
+
+### Installing an unreleased build via clusterctl
+
+To test the clusterctl install path without a GitHub release, use a local
+overrides directory:
+
+```bash
+# 1. Generate artifacts (IMG must be an image the mgmt cluster can pull)
+make release-manifests IMG=localhost/cluster-api-provider-otc:dev
+
+# 2. Drop them into the clusterctl overrides layout
+mkdir -p ~/.cluster-api/overrides/infrastructure-otc/v0.1.0
+cp out/* ~/.cluster-api/overrides/infrastructure-otc/v0.1.0/
+
+# 3. Point the provider entry in ~/.cluster-api/clusterctl.yaml at it
+#    providers:
+#      - name: otc
+#        url: ~/.cluster-api/overrides/infrastructure-otc/v0.1.0/infrastructure-components.yaml
+#        type: InfrastructureProvider
+
+# 4. Install
+clusterctl init --infrastructure otc:v0.1.0
+```
+
+### Releasing
+
+Releases are built entirely by CI (`.github/workflows/release.yml`): pushing
+a `v*` tag builds and pushes
+`ghcr.io/d-velop/cluster-api-provider-otc:<tag>`, regenerates the clusterctl
+artifacts for the tagged commit, and creates the GitHub Release with them
+attached.
+
+```bash
+git tag -a v0.2.0 -m "infrastructure-otc v0.2.0"
+git push origin v0.2.0
 ```
