@@ -156,6 +156,11 @@ Everything CAPI users expect from any provider; mostly small, high-leverage.
   ClusterClasses keep the self-patch wrapped in a 2-min retry loop
   (whether the Flatcar sysext kubelet sources /etc/default/kubelet is
   unverified — convert once proven live).
+  **Bumped again 2026-12-01** to CAPI **v1.14.4** (controller-runtime
+  v0.24.1, k8s.io/* v0.36.7; `sigs.k8s.io/cluster-api/api` is now a separate
+  module required at the same tag). controller-runtime v0.25 / k8s v0.37 are
+  held back until a stable CAPI release targets them. Contract stays
+  `v1beta1`. Not yet live-verified on real OTC.
 - [x] **Shrink Secrets RBAC — scoped to actual use (2026-07-21).** Dropped
   `update` (nothing used it: the SSH Secret is Create-once, finalizers use
   Patch, the CCM/CSI writers hit the workload cluster's own client);
@@ -182,20 +187,30 @@ ships deliberately, see BACKLOG); CI is
 nightly real-OTC e2e is a follow-up pending org security sign-off on cloud
 credentials in Actions.
 
-- [ ] **Execute the migration**: create the public repo, fresh root commit
-  of the current tree minus exclusions, wire branch protection.
-- [ ] **CI on every PR**: GitHub Actions — build, lint, unit/envtest.
-- [ ] **Tagged releases**: `infrastructure-components.yaml` + `metadata.yaml`
-  + flavor templates as assets, controller image published to a public
-  registry, install path in README switched from local-overrides to the
-  release.
+- [x] **Execute the migration** (DONE 2026-07-21): public repo created from
+  a fresh root commit of the tree minus exclusions.
+- [ ] **Branch protection on `main`**: not configured (checked 2026-12-01).
+  Require the PR checks before merge.
+- [x] **CI on every PR** (DONE 2026-07-21): GitHub Actions — lint,
+  unit/envtest, and the Kind e2e smoke suite, on PRs and pushes to `main`.
+- [x] **Tagged releases** (DONE 2026-07-21, `v0.1.0`): the tag-triggered
+  release workflow pushes the controller image to
+  `ghcr.io/d-velop/cluster-api-provider-otc` and attaches
+  `infrastructure-components.yaml`, `metadata.yaml`, the flavor templates and
+  the ClusterClass assets; the README quick start installs from the release.
+  Next: a release carrying the 2026-12-01 dependency update (a minor bump
+  needs a new `releaseSeries` entry in `metadata.yaml`).
+- [ ] **Dependency automation**: no Dependabot/Renovate; the 2026-12-01
+  update was manual.
 - [ ] **CAPI e2e test framework**: QuickStart / Self-hosted /
   clusterctl-upgrade specs; ideally a nightly run against a real OTC tenant
   (CAPH does exactly this against Hetzner). The current `make test-e2e` is a
   scaffold-level smoke test.
-- [ ] **Docs & community files**: quick-start against a real release,
-  generated API reference, CONTRIBUTING.md, OWNERS/maintainers, verified
-  SECURITY.md contact channel, version/compat matrix (provider ↔ CAPI ↔ k8s).
+- [ ] **Docs & community files** (partial): quick-start against a real
+  release is done, and SECURITY.md routes reports through GitHub Security
+  Advisories. Still missing: generated API reference, CONTRIBUTING.md,
+  OWNERS/maintainers (or CODEOWNERS), version/compat matrix
+  (provider ↔ CAPI ↔ k8s).
 - [ ] **MachineHealthCheck remediation verified live** (out-of-band deletion
   detection currently rides on resync latency — document or fix).
 
