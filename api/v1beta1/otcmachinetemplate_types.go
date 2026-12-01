@@ -87,5 +87,5 @@ type OTCMachineTemplateList struct {
 }
 
 func init() {
-	SchemeBuilder.Register(&OTCMachineTemplate{}, &OTCMachineTemplateList{})
+	objectTypes = append(objectTypes, &OTCMachineTemplate{}, &OTCMachineTemplateList{})
 }
