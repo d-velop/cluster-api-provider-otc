@@ -12,7 +12,7 @@ Kubernetes Cluster API (CAPI) infrastructure provider for Open Telekom Cloud (OT
 - **controller-runtime:** `v0.24.1` (k8s.io/* `v0.36.x` — the set CAPI v1.14 is built against; controller-runtime v0.25 needs k8s v0.37)
 - **Scaffold:** kubebuilder v4, single-group layout (`api/v1beta1`, `internal/controller`)
 - **OTC SDK:** `github.com/opentelekomcloud/gophertelekomcloud` (AK/SK auth)
-- **Status:** Functional provider, evaluation project — workload clusters are E2E-verified on real OTC; remaining work is packaging/release (public home, module rename), not core functionality. See `STATUS.md` for what's implemented vs. pending. Do not assume features listed in design docs are complete.
+- **Status:** Functional provider, evaluation project — workload clusters are E2E-verified on real OTC; public on GitHub with a tagged `v0.1.0` release; remaining work is release engineering (automated real-OTC e2e, branch protection, community docs), not core functionality. See `STATUS.md` for what's implemented vs. pending. Do not assume features listed in design docs are complete.
 
 See also:
 - `AGENTS.md` — kubebuilder rules (auto-generated files, scaffold markers, K8s logging conventions). Follow these when editing `api/`, `internal/controller/`, or `config/`.

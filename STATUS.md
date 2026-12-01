@@ -1,6 +1,6 @@
 # Project Status
 
-**Last Updated:** 2026-07-21 (main @ `f3957d1`)
+**Last Updated:** 2026-12-01 (main @ `ad0497a`)
 
 The provider provisions **fully functional, kubectl-reachable workload clusters
 on real OTC**. The milestones below have been exercised end-to-end against live
@@ -8,8 +8,14 @@ OTC infrastructure (kubeadm control plane, workers + Cilium, NAT egress,
 opt-in ELB-fronted control plane, concurrent worker creates, the Flatcar node
 image, the external-mode OTC CCM with working `Service type=LoadBalancer`,
 the CSI driver's dynamic EVS PVs, ClusterClass-driven topologies including a
-live 3-CP HA version upgrade, and clean teardown). Remaining work is packaging
-(public home, module rename, release), not core functionality.
+live 3-CP HA version upgrade, and clean teardown). The provider is public at
+github.com/d-velop/cluster-api-provider-otc with a tagged `v0.1.0` release.
+Remaining work is release engineering (automated real-OTC e2e, branch
+protection, community docs — see `docs/ROADMAP.md` M3), not core functionality.
+
+**Not yet re-verified live:** the 2026-12-01 dependency update (CAPI v1.14.4,
+controller-runtime v0.24.1, k8s v0.36.7, OTC SDK v0.9.10) passed the unit,
+envtest and Kind e2e suites only. The last real-OTC runs predate it.
 
 ## Completed
 
@@ -91,8 +97,8 @@ live 3-CP HA version upgrade, and clean teardown). Remaining work is packaging
   `addon-otc-csi.yaml`) + automatic `csi-otc-cloud-config` writer, tracked by
   the `CSIConfigReady` condition — closes the CCM/CSI stack together with the
   external-mode CCM section below (see `docs/BACKLOG.md`)
-- ✅ `hack/otc-cleanup` — list/force-delete stuck NAT gateways + VPCs (internal
-  dev tool, kept out of the published tree)
+- ✅ `hack/otc-cleanup` — list/force-delete stuck NAT gateways + VPCs (dev
+  tool)
 - ✅ `hack/terraform/bootstrap` — terraform project for dev AK/SK, SWR org/repos,
   and Flatcar image registration (supersedes `dev-credentials`/`swr`/`swr-publisher`, 2026-07-10)
 
@@ -161,15 +167,21 @@ None block bringing up a working cluster.
 
 - ✅ **clusterctl packaging** — `metadata.yaml` + `make release-manifests` produce
   `out/{metadata,infrastructure-components}.yaml`; provider label
-  `cluster.x-k8s.io/provider: infrastructure-otc`; installs as `infrastructure-otc`
-  via clusterctl local-overrides (see README). A registry-pushed image + tagged
-  release is the only remaining step for a non-local install.
-- ⬜ **Public home + module rename** — LICENSE/headers/hygiene done
-  (2026-07-06); the module path rename and the GitHub move + `v0.1.0` release
-  await the target-URL decision.
-- ⬜ **Automated E2E / CI** — current real-OTC verification is manual;
-  `make test-e2e` (Kind) doesn't yet exercise a provisioning path. CI tool
-  deferred until the public home is decided.
+  `cluster.x-k8s.io/provider: infrastructure-otc`. Released as `v0.1.0`
+  (2026-07-21): the tag-triggered release workflow pushes the image to
+  `ghcr.io/d-velop/cluster-api-provider-otc` and attaches the clusterctl
+  assets; the README quick start installs from the release
+  (`clusterctl init --infrastructure otc:v0.1.0`). Local-overrides remains the
+  dev path.
+- ✅ **Public home** — github.com/d-velop/cluster-api-provider-otc, started
+  from a fresh root commit (2026-07-21). No module rename was needed (the
+  module path already matched). `main` has no branch protection yet.
+- 🟡 **Automated E2E / CI** — GitHub Actions runs lint, unit/envtest and the
+  Kind e2e suite on every PR and on pushes to `main`. The Kind suite is a
+  smoke test (manager starts, metrics served) and doesn't exercise a
+  provisioning path; real-OTC verification is still manual.
+- ⬜ **Dependency automation** — no Dependabot/Renovate; the 2026-12-01
+  update was done by hand.
 - ✅ **Multi-control-plane HA behind the ELB** — 3 CP nodes across
   `eu-de-01/02/03` on 3 distinct hosts, verified live 2026-07-03.
 - ✅ **Validating webhooks** — implemented 2026-07-05 (see below); CEL covers
@@ -182,6 +194,23 @@ None block bringing up a working cluster.
 - ⬜ Volume management beyond root disk (data volumes landed; further work TBD)
 
 ## Landed since the previous status (all on `main`)
+
+**Dependency update (2026-12-01, `8b7fc4b`):** cluster-api v1.13.4 → v1.14.4
+(plus the now separately versioned `sigs.k8s.io/cluster-api/api` module),
+controller-runtime v0.23.3 → v0.24.1, k8s.io/* v0.35.4 → v0.36.7,
+gophertelekomcloud v0.9.5 → v0.9.10, Go 1.25 → 1.26, controller-gen v0.21.0.
+controller-runtime and k8s deliberately stay one minor behind latest: CAPI
+v1.14 is built against that pair. The SDK bump changed the ELB v3 function
+signatures, so the dedicated LB backend was ported. Verified by the
+unit/envtest suite (also with `-race`), the Kind e2e suite, a release-manifest
+render and an image build — **not** by a real-OTC run; the ported dedicated-LB
+path in particular is unit-tested only.
+
+**LB/provisioning consolidation (2026-12-01, `cc5b776`):** LB backends renamed
+to `loadbalancer_{shared,dedicated}.go`; `provisioning.go` holds the timeout
+handling shared by the NAT gateway and control-plane LB stages, with a typed
+`ProvisioningTimeoutError`; `OTCClusterSpec.ControlPlaneLBEnabled()` added;
+the unused `status.loadBalancerID` field removed.
 
 **Full-codebase quality refactor (2026-07-21, `f3957d1`):** behavior-preserving
 restructuring from a strict whole-repo review. Highlights: one `addonConfig`
