@@ -52,6 +52,8 @@ Do not move files around. The CLI expects files in specific locations.
 ### Always Use CLI Commands
 Always use `kubebuilder create api` and `kubebuilder create webhook` to scaffold. Do NOT create files manually.
 
+**After `kubebuilder create api` in this repo:** the scaffolded `init()` calls `SchemeBuilder.Register(&Kind{}, &KindList{})`, which does not compile here. `api/v1beta1/groupversion_info.go` uses the apimachinery scheme builder (controller-runtime's `scheme.Builder` is deprecated since v0.24), so replace that line with `objectTypes = append(objectTypes, &Kind{}, &KindList{})`.
+
 ### E2E Tests Require an Isolated Kind Cluster
 The e2e tests are designed to validate the solution in an isolated environment (similar to GitHub Actions CI).
 Ensure you run them against a dedicated [Kind](https://kind.sigs.k8s.io/) cluster (not your “real” dev/prod cluster).

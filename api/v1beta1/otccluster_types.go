@@ -523,5 +523,5 @@ type OTCClusterList struct {
 }
 
 func init() {
-	SchemeBuilder.Register(&OTCCluster{}, &OTCClusterList{})
+	objectTypes = append(objectTypes, &OTCCluster{}, &OTCClusterList{})
 }
