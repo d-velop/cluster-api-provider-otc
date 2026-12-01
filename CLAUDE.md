@@ -7,9 +7,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Kubernetes Cluster API (CAPI) infrastructure provider for Open Telekom Cloud (OTC). Provisions workload clusters on OTC infrastructure (ECS, VPC, ELB, Security Groups) via declarative CRDs.
 
 - **Module:** `github.com/d-velop/cluster-api-provider-otc`
-- **Go:** 1.25 (`go.mod`)
-- **CAPI:** `sigs.k8s.io/cluster-api v1.13.4` (Go types: `api/core/v1beta2`; our CRDs implement contract v1beta1, see `metadata.yaml`)
-- **controller-runtime:** `v0.23.3`
+- **Go:** 1.26 (`go.mod`)
+- **CAPI:** `sigs.k8s.io/cluster-api v1.14.4` + the separately versioned `sigs.k8s.io/cluster-api/api` module at the same tag (Go types: `api/core/v1beta2`; our CRDs implement contract v1beta1, see `metadata.yaml`)
+- **controller-runtime:** `v0.24.1` (k8s.io/* `v0.36.x` — the set CAPI v1.14 is built against; controller-runtime v0.25 needs k8s v0.37)
 - **Scaffold:** kubebuilder v4, single-group layout (`api/v1beta1`, `internal/controller`)
 - **OTC SDK:** `github.com/opentelekomcloud/gophertelekomcloud` (AK/SK auth)
 - **Status:** Functional provider, evaluation project — workload clusters are E2E-verified on real OTC; remaining work is packaging/release (public home, module rename), not core functionality. See `STATUS.md` for what's implemented vs. pending. Do not assume features listed in design docs are complete.

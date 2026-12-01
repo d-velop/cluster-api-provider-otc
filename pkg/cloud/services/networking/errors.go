@@ -102,8 +102,7 @@ func (e *RetryLaterError) Error() string { return e.Msg }
 // callers can recover the retry delay even when the error was wrapped (e.g.
 // via fmt.Errorf("...: %w", ...)).
 func AsRetryLater(err error) (*RetryLaterError, bool) {
-	var rl *RetryLaterError
-	if errors.As(err, &rl) {
+	if rl, ok := errors.AsType[*RetryLaterError](err); ok {
 		return rl, true
 	}
 	return nil, false

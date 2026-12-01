@@ -326,8 +326,7 @@ func (r *OTCClusterReconciler) reconcileNormal(ctx context.Context, clusterScope
 //  4. nil — condition True, continue.
 func applyProvisioningOutcome(ctx context.Context, otcCluster *infrav1.OTCCluster, condType string, err error) (ctrl.Result, bool, error) {
 	log := ctrl.LoggerFrom(ctx)
-	var timedOut *networking.ProvisioningTimeoutError
-	if errors.As(err, &timedOut) {
+	if timedOut, ok := errors.AsType[*networking.ProvisioningTimeoutError](err); ok {
 		markClusterFailed(otcCluster, fmt.Sprintf(
 			"%s provisioning timed out (stuck >%s); delete the OTCCluster to retry",
 			timedOut.Resource, timedOut.Timeout))

@@ -14,7 +14,7 @@ live 3-CP HA version upgrade, and clean teardown). Remaining work is packaging
 ## Completed
 
 ### Project structure
-- ✅ Kubebuilder scaffolding (Go 1.25, cluster-api v1.13.4 (v1beta2 Go types, v1beta1 contract), controller-runtime v0.23.3)
+- ✅ Kubebuilder scaffolding (Go 1.26, cluster-api v1.14.4 (v1beta2 Go types, v1beta1 contract), controller-runtime v0.24.1)
 - ✅ API definitions: OTCCluster, OTCMachine, OTCMachineTemplate,
   OTCClusterTemplate (the ClusterClass infra-cluster-template contract)
 - ✅ CRD generation, validation markers, printer columns (Ready, Endpoint)

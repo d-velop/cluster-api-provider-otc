@@ -51,13 +51,9 @@ func (b dedicatedV3Backend) lbType() infrav1.LoadBalancerType {
 }
 
 func (b dedicatedV3Backend) find(name string) (LoadBalancer, error) {
-	pages, err := loadbalancers.List(b.client, loadbalancers.ListOpts{Name: []string{name}}).AllPages()
+	list, err := loadbalancers.List(b.client, loadbalancers.ListOpts{Name: []string{name}})
 	if err != nil {
 		return LoadBalancer{}, fmt.Errorf("failed to list load balancers: %w", err)
-	}
-	list, err := loadbalancers.ExtractLoadbalancers(pages)
-	if err != nil {
-		return LoadBalancer{}, fmt.Errorf("failed to extract load balancers: %w", err)
 	}
 	for i := range list {
 		if list[i].Name == name {
@@ -88,7 +84,7 @@ func (b dedicatedV3Backend) create(p lbCreateParams) (LoadBalancer, error) {
 		AvailabilityZoneList: p.AvailabilityZones,
 		PublicIpIDs:          []string{p.EIPID},
 		Guaranteed:           &guaranteed,
-	}).Extract()
+	})
 	if err != nil {
 		return LoadBalancer{}, fmt.Errorf("failed to create control-plane load balancer: %w", err)
 	}
@@ -96,7 +92,7 @@ func (b dedicatedV3Backend) create(p lbCreateParams) (LoadBalancer, error) {
 }
 
 func (b dedicatedV3Backend) get(id string) (LoadBalancer, error) {
-	lb, err := loadbalancers.Get(b.client, id).Extract()
+	lb, err := loadbalancers.Get(b.client, id)
 	if err != nil {
 		return LoadBalancer{}, fmt.Errorf("failed to get load balancer %s: %w", id, err)
 	}
@@ -117,16 +113,12 @@ func (b dedicatedV3Backend) settleAfterMutation() bool { return false }
 // instead of re-creating avoids ELB.8907 "already has a listener with
 // protocol_port 6443" after a crash between create and status persist.
 func (b dedicatedV3Backend) findListener(lbID string) (string, error) {
-	pages, err := listeners.List(b.client, listeners.ListOpts{
+	list, err := listeners.List(b.client, listeners.ListOpts{
 		LoadBalancerID: []string{lbID},
 		ProtocolPort:   []int{controlPlanePort},
-	}).AllPages()
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to list listeners: %w", err)
-	}
-	list, err := listeners.ExtractListeners(pages)
-	if err != nil {
-		return "", fmt.Errorf("failed to extract listeners: %w", err)
 	}
 	if len(list) > 0 {
 		return list[0].ID, nil
@@ -140,7 +132,7 @@ func (b dedicatedV3Backend) createListener(lbID, name string) (string, error) {
 		LoadbalancerID: lbID,
 		Protocol:       listeners.ProtocolTCP,
 		ProtocolPort:   controlPlanePort,
-	}).Extract()
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to create listener: %w", err)
 	}
@@ -148,13 +140,9 @@ func (b dedicatedV3Backend) createListener(lbID, name string) (string, error) {
 }
 
 func (b dedicatedV3Backend) findPool(lbID string) (string, error) {
-	pages, err := pools.List(b.client, pools.ListOpts{LoadbalancerID: []string{lbID}}).AllPages()
+	list, err := pools.List(b.client, pools.ListOpts{LoadbalancerID: []string{lbID}})
 	if err != nil {
 		return "", fmt.Errorf("failed to list pools: %w", err)
-	}
-	list, err := pools.ExtractPools(pages)
-	if err != nil {
-		return "", fmt.Errorf("failed to extract pools: %w", err)
 	}
 	if len(list) > 0 {
 		return list[0].ID, nil
@@ -168,7 +156,7 @@ func (b dedicatedV3Backend) createPool(listenerID, name string) (string, error) 
 		ListenerID: listenerID,
 		Protocol:   "TCP",
 		LBMethod:   "ROUND_ROBIN",
-	}).Extract()
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to create pool: %w", err)
 	}
@@ -178,7 +166,7 @@ func (b dedicatedV3Backend) createPool(listenerID, name string) (string, error) 
 // findMonitor reads the pool's own healthmonitor_id: OTC ELB rejects
 // filtering /healthmonitors by pool_id (SYS.0400).
 func (b dedicatedV3Backend) findMonitor(poolID string) (string, error) {
-	p, err := pools.Get(b.client, poolID).Extract()
+	p, err := pools.Get(b.client, poolID)
 	if err != nil {
 		return "", fmt.Errorf("failed to get pool %s: %w", poolID, err)
 	}
@@ -192,7 +180,7 @@ func (b dedicatedV3Backend) createMonitor(poolID string) (string, error) {
 		Delay:      5,
 		Timeout:    3,
 		MaxRetries: 3,
-	}).Extract()
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to create health monitor: %w", err)
 	}
@@ -206,13 +194,9 @@ func (b dedicatedV3Backend) findMember(poolID, address string) (string, error) {
 	if poolID == "" || address == "" {
 		return "", nil
 	}
-	pages, err := members.List(b.client, poolID, members.ListOpts{Address: address}).AllPages()
+	list, err := members.List(b.client, poolID, members.ListOpts{Address: []string{address}})
 	if err != nil {
 		return "", fmt.Errorf("failed to list pool members: %w", err)
-	}
-	list, err := members.ExtractMembers(pages)
-	if err != nil {
-		return "", fmt.Errorf("failed to extract pool members: %w", err)
 	}
 	for _, m := range list {
 		if m.Address == address {
@@ -232,7 +216,7 @@ func (b dedicatedV3Backend) registerMember(poolID, address, neutronSubnetID stri
 		Address:      address,
 		ProtocolPort: controlPlanePort,
 		SubnetID:     neutronSubnetID,
-	}).Extract()
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to register pool member: %w", err)
 	}
@@ -244,30 +228,30 @@ func (b dedicatedV3Backend) deregisterMember(poolID, memberID string) error {
 		return nil
 	}
 	return deleteIgnoring404("pool member", memberID, func() error {
-		return members.Delete(b.client, poolID, memberID).ExtractErr()
+		return members.Delete(b.client, poolID, memberID)
 	})
 }
 
 func (b dedicatedV3Backend) deleteMonitor(id string) error {
 	return deleteIgnoring404("health monitor", id, func() error {
-		return monitors.Delete(b.client, id).ExtractErr()
+		return monitors.Delete(b.client, id)
 	})
 }
 
 func (b dedicatedV3Backend) deletePool(id string) error {
 	return deleteIgnoring404("pool", id, func() error {
-		return pools.Delete(b.client, id).ExtractErr()
+		return pools.Delete(b.client, id)
 	})
 }
 
 func (b dedicatedV3Backend) deleteListener(id string) error {
 	return deleteIgnoring404("listener", id, func() error {
-		return listeners.Delete(b.client, id).ExtractErr()
+		return listeners.Delete(b.client, id)
 	})
 }
 
 func (b dedicatedV3Backend) deleteLoadBalancer(id string) error {
 	return deleteIgnoring404("load balancer", id, func() error {
-		return loadbalancers.Delete(b.client, id).ExtractErr()
+		return loadbalancers.Delete(b.client, id)
 	})
 }

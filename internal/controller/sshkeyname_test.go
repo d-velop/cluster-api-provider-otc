@@ -19,8 +19,6 @@ package controller
 import (
 	"testing"
 
-	"k8s.io/utils/ptr"
-
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
 )
 
@@ -31,7 +29,7 @@ func TestResolveKeyPairName(t *testing.T) {
 	if got := resolveKeyPairName("ns1", "c1", generated); got != "ns1-c1-keypair" {
 		t.Errorf("generated name = %q, want ns1-c1-keypair", got)
 	}
-	byo := &infrav1.OTCCluster{Spec: infrav1.OTCClusterSpec{SSHKeyName: ptr.To("team-key")}}
+	byo := &infrav1.OTCCluster{Spec: infrav1.OTCClusterSpec{SSHKeyName: new("team-key")}}
 	if got := resolveKeyPairName("ns1", "c1", byo); got != "team-key" {
 		t.Errorf("BYO name = %q, want team-key", got)
 	}
