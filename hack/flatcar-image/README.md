@@ -55,7 +55,7 @@ terraform apply -var "obs_bucket=capi-otc-flatcar"
 terraform output flatcar_image_names   # map keyed by k8s version; already referenced by the samples by name
 ```
 
-The workload sample (`config/samples/cluster-template-flatcar.yaml`) references
+The workload template (`templates/cluster-template-flatcar.yaml`) references
 the image **by name** (`capi-flatcar-k8s-1.34.9`), so once the apply succeeds a
 Flatcar cluster resolves it automatically — no UUID copy/paste needed.
 

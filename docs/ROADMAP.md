@@ -76,10 +76,11 @@ Everything CAPI users expect from any provider; mostly small, high-leverage.
   runtime shell vars are `$$`-escaped against clusterctl's envsubst.
   `make release-manifests` copies templates + the ClusterClass assets into
   `out/`; README documents `clusterctl generate cluster --flavor`. All 7
-  verified rendering via `clusterctl generate cluster --from`. Residual:
-  attaching to actual releases is M3's tagged-releases item; the
-  config/samples originals remain the dev-path copies (drift risk — decide
-  single source when M3 wires release automation).
+  verified rendering via `clusterctl generate cluster --from`. Since
+  resolved: the templates ship as release assets (M3, `v0.1.0`), and
+  `templates/` is the single source for cluster shapes — the
+  `config/samples` cluster-template copies were removed, so there is no
+  drift risk. `config/samples/` keeps the add-ons and ClusterClasses.
 - [x] **Scale-from-zero auto-capacity** (DONE 2026-07-21). New
   `OTCMachineTemplateReconciler` resolves the template's ECS flavor (Nova
   flavors GET; OTC flavor IDs equal names) into

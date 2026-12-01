@@ -280,3 +280,146 @@ func TestDeleteLoadBalancerPropagatesError(t *testing.T) {
 		t.Fatal("expected non-404 error to propagate, got nil")
 	}
 }
+
+// TestDedicatedFindMember pins the dedicated (ELB v3) member lookup: the
+// backend IP goes out as the `address` query filter, and the result is still
+// matched client-side so an unfiltered answer cannot adopt the wrong member.
+func TestDedicatedFindMember(t *testing.T) {
+	var gotAddress []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/pools/pool-1/members" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", http.StatusNotFound)
+			return
+		}
+		gotAddress = r.URL.Query()["address"]
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"members": []any{
+				map[string]any{"id": "mem-other", "address": "10.0.0.9"},
+				map[string]any{"id": "mem-1", "address": "10.0.0.5"},
+			},
+		})
+	}))
+	defer srv.Close()
+	b := dedicatedBackend(srv)
+
+	id, err := b.findMember("pool-1", "10.0.0.5")
+	if err != nil {
+		t.Fatalf("findMember: %v", err)
+	}
+	if id != "mem-1" {
+		t.Errorf("expected mem-1 (matched by address), got %q", id)
+	}
+	if len(gotAddress) != 1 || gotAddress[0] != "10.0.0.5" {
+		t.Errorf("expected query address=10.0.0.5, got %v", gotAddress)
+	}
+
+	id, err = b.findMember("pool-1", "10.0.0.77")
+	if err != nil {
+		t.Fatalf("findMember (no match): %v", err)
+	}
+	if id != "" {
+		t.Errorf("expected no member for an unregistered address, got %q", id)
+	}
+}
+
+// TestDedicatedFindMemberGuardsAndErrors covers the two non-happy paths: an
+// empty pool ID or address is a silent miss without any API call (the pool
+// may not exist yet), and a list failure surfaces instead of reading as "no
+// member" — which would make the caller register a duplicate.
+func TestDedicatedFindMemberGuardsAndErrors(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		http.Error(w, `{"code":"ELB.0500"}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	b := dedicatedBackend(srv)
+
+	for _, tc := range []struct{ poolID, address string }{{"", "10.0.0.5"}, {"pool-1", ""}} {
+		id, err := b.findMember(tc.poolID, tc.address)
+		if err != nil || id != "" {
+			t.Errorf("findMember(%q, %q): expected silent miss, got id=%q err=%v", tc.poolID, tc.address, id, err)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("expected no API call for empty arguments, got %d", requests)
+	}
+
+	if _, err := b.findMember("pool-1", "10.0.0.5"); err == nil {
+		t.Fatal("expected a list failure to propagate, got nil")
+	}
+}
+
+// TestDedicatedRegisterMember pins the dedicated (ELB v3) member create: the
+// node is registered on the control-plane port with the subnet's neutron
+// subnet ID sent as subnet_cidr_id, and the new member's ID is returned.
+func TestDedicatedRegisterMember(t *testing.T) {
+	var body struct {
+		Member struct {
+			Address      string `json:"address"`
+			ProtocolPort int    `json:"protocol_port"`
+			SubnetCidrID string `json:"subnet_cidr_id"`
+		} `json:"member"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/pools/pool-1/members" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected", http.StatusNotFound)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"member": map[string]any{"id": "mem-1", "address": "10.0.0.5"},
+		})
+	}))
+	defer srv.Close()
+
+	id, err := dedicatedBackend(srv).registerMember("pool-1", "10.0.0.5", "neutron-sub-1")
+	if err != nil {
+		t.Fatalf("registerMember: %v", err)
+	}
+	if id != "mem-1" {
+		t.Errorf("expected member id mem-1, got %q", id)
+	}
+	if body.Member.Address != "10.0.0.5" {
+		t.Errorf("expected address 10.0.0.5, got %q", body.Member.Address)
+	}
+	if body.Member.ProtocolPort != controlPlanePort {
+		t.Errorf("expected protocol_port %d, got %d", controlPlanePort, body.Member.ProtocolPort)
+	}
+	if body.Member.SubnetCidrID != "neutron-sub-1" {
+		t.Errorf("expected subnet_cidr_id neutron-sub-1, got %q", body.Member.SubnetCidrID)
+	}
+}
+
+// TestDedicatedRegisterMemberGuardsAndErrors covers the non-happy paths: an
+// empty pool ID or address is rejected before any API call, and a create
+// failure surfaces as an error.
+func TestDedicatedRegisterMemberGuardsAndErrors(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		http.Error(w, `{"code":"ELB.8905","message":"quota exceeded"}`, http.StatusConflict)
+	}))
+	defer srv.Close()
+	b := dedicatedBackend(srv)
+
+	for _, tc := range []struct{ poolID, address string }{{"", "10.0.0.5"}, {"pool-1", ""}} {
+		if _, err := b.registerMember(tc.poolID, tc.address, "neutron-sub-1"); err == nil {
+			t.Errorf("registerMember(%q, %q): expected an error for empty arguments", tc.poolID, tc.address)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("expected no API call for empty arguments, got %d", requests)
+	}
+
+	if _, err := b.registerMember("pool-1", "10.0.0.5", "neutron-sub-1"); err == nil {
+		t.Fatal("expected a create failure to propagate, got nil")
+	}
+}
