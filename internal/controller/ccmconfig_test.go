@@ -118,8 +118,13 @@ func ccmTestScope(t *testing.T, labeled bool, withIdentity bool) *scope.ClusterS
 			"projectName": []byte("eu-de_capi-dev"),
 		},
 	}
-	mgmt := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, otcCluster, credsSecret).Build()
-	return &scope.ClusterScope{Client: mgmt, Cluster: cluster, OTCCluster: otcCluster}
+	mgmt := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, otcCluster, credsSecret).
+		WithStatusSubresource(otcCluster).Build()
+	// The OTC client is injected (never used: every OTC lookup goes through
+	// a reconciler seam), so no identityRef is needed to build the scope.
+	return mustClusterScope(t, scope.ClusterScopeParams{
+		Client: mgmt, Cluster: cluster, OTCCluster: otcCluster, OTCClient: &cloud.Client{},
+	})
 }
 
 func findClusterCondition(otcCluster *infrav1.OTCCluster, condType string) *metav1.Condition {
@@ -141,7 +146,7 @@ func TestReconcileCCMConfigSkipsUnlabeled(t *testing.T) {
 			return nil, nil
 		},
 	}
-	requeue, err := r.reconcileCCMConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.ccmAddon())
 	if err != nil || requeue {
 		t.Fatalf("unlabeled: requeue=%v err=%v, want false/nil", requeue, err)
 	}
@@ -165,7 +170,7 @@ func TestReconcileCCMConfigWritesSecret(t *testing.T) {
 			return testNeutronNetworkID, testNeutronSubnetID, nil
 		},
 	}
-	requeue, err := r.reconcileCCMConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.ccmAddon())
 	if err != nil || requeue {
 		t.Fatalf("write: requeue=%v err=%v, want false/nil", requeue, err)
 	}
@@ -203,7 +208,7 @@ func TestReconcileCCMConfigRequeuesWhileUnreachable(t *testing.T) {
 			return testNeutronNetworkID, testNeutronSubnetID, nil
 		},
 	}
-	requeue, err := r.reconcileCCMConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.ccmAddon())
 	if err != nil {
 		t.Fatalf("unreachable workload must not be an error, got %v", err)
 	}
@@ -222,7 +227,7 @@ func TestReconcileCCMConfigRequeuesWhileUnreachable(t *testing.T) {
 func TestReconcileCCMConfigMissingIdentityRefErrors(t *testing.T) {
 	cs := ccmTestScope(t, true, false)
 	r := &OTCClusterReconciler{Recorder: record.NewFakeRecorder(24)}
-	_, err := r.reconcileCCMConfig(context.Background(), cs)
+	_, err := r.reconcileAddonConfig(context.Background(), cs, r.ccmAddon())
 	if err == nil {
 		t.Fatal("expected an error when the OTCCluster has no identityRef")
 	}
@@ -267,7 +272,7 @@ func TestReconcileCCMConfigSkipsWhenConditionTrue(t *testing.T) {
 			return nil, nil
 		},
 	}
-	requeue, err := r.reconcileCCMConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.ccmAddon())
 	if err != nil || requeue {
 		t.Fatalf("already-done: requeue=%v err=%v, want false/nil", requeue, err)
 	}
@@ -288,7 +293,7 @@ func TestReconcileCCMConfigRerendersOnCredentialRotation(t *testing.T) {
 			return testNeutronNetworkID, testNeutronSubnetID, nil
 		},
 	}
-	if _, err := r.reconcileCCMConfig(context.Background(), cs); err != nil {
+	if _, err := r.reconcileAddonConfig(context.Background(), cs, r.ccmAddon()); err != nil {
 		t.Fatalf("initial write: %v", err)
 	}
 	firstRevision := cs.OTCCluster.Status.CCMConfigCredentialsRevision
@@ -297,7 +302,7 @@ func TestReconcileCCMConfigRerendersOnCredentialRotation(t *testing.T) {
 	}
 
 	rotateCredentials(t, cs, "AKIA-ROTATED")
-	requeue, err := r.reconcileCCMConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.ccmAddon())
 	if err != nil || requeue {
 		t.Fatalf("post-rotation: requeue=%v err=%v, want false/nil", requeue, err)
 	}

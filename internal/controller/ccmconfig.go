@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"errors"
 	"fmt"
 
@@ -96,15 +95,6 @@ func (r *OTCClusterReconciler) ccmAddon() addonConfig {
 			return renderCCMCloudConf(conf), nil
 		},
 	}
-}
-
-// reconcileCCMConfig writes the CCM's cloud.conf Secret into the workload
-// cluster for Clusters labeled ccm: otc. See reconcileAddonConfig for the
-// requeue/condition/rotation semantics.
-func (r *OTCClusterReconciler) reconcileCCMConfig(
-	ctx context.Context, clusterScope *scope.ClusterScope,
-) (bool, error) {
-	return r.reconcileAddonConfig(ctx, clusterScope, r.ccmAddon())
 }
 
 // ccmConfFor gathers every cloud.conf input. Errors are static text +

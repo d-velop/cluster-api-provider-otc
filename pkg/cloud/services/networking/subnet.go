@@ -37,10 +37,6 @@ const (
 
 // ReconcileSubnets ensures subnets exist for the cluster
 func ReconcileSubnets(clusterScope *scope.ClusterScope, vpcID string) ([]infrav1.SubnetSpec, error) {
-	if clusterScope.OTCClient == nil {
-		return nil, fmt.Errorf("OTC client not initialized")
-	}
-
 	subnetSpecs := clusterScope.OTCCluster.Spec.Network.Subnets
 	if len(subnetSpecs) == 0 {
 		// Create default subnet if none specified
@@ -124,9 +120,6 @@ func reconcileSubnet(
 
 // getSubnet returns the full subnet struct for the given VPC subnet ID.
 func getSubnet(client *cloud.Client, vpcID, subnetID string) (*subnets.Subnet, error) {
-	if client == nil {
-		return nil, fmt.Errorf("OTC client not initialized")
-	}
 	if subnetID == "" {
 		return nil, fmt.Errorf("subnetID required")
 	}
@@ -238,10 +231,6 @@ func IsSubnetUsedByRoutesError(err error) bool {
 
 // DeleteSubnet deletes a subnet
 func DeleteSubnet(clusterScope *scope.ClusterScope, vpcID, subnetID string) error {
-	if clusterScope.OTCClient == nil {
-		return fmt.Errorf("OTC client not initialized")
-	}
-
 	if subnetID == "" {
 		return nil
 	}

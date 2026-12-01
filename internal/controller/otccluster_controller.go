@@ -25,7 +25,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/klog/v2"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -35,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
+	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/scope"
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/services/compute"
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/services/networking"
@@ -153,6 +153,7 @@ func (r *OTCClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 }
 
 func (r *OTCClusterReconciler) reconcileNormal(ctx context.Context, clusterScope *scope.ClusterScope) (res ctrl.Result, reterr error) {
+	log := ctrl.LoggerFrom(ctx)
 	otcCluster := clusterScope.OTCCluster
 
 	if requeue, err := r.ensureFinalizers(ctx, otcCluster); err != nil {
@@ -186,7 +187,7 @@ func (r *OTCClusterReconciler) reconcileNormal(ctx context.Context, clusterScope
 	// Core network stages (VPC → subnets → security groups): each stage's
 	// closure does the service call and status-field assignment; the shared
 	// error/condition choreography lives once in runNetworkStage.
-	if err := runNetworkStage(otcCluster, clusterScope.Name(), "VPC", infrav1.ConditionVPCReady, func() error {
+	if err := runNetworkStage(ctx, otcCluster, clusterScope.Name(), "VPC", infrav1.ConditionVPCReady, func() error {
 		vpcID, err := networking.ReconcileVPC(clusterScope)
 		if err != nil {
 			return err
@@ -197,7 +198,7 @@ func (r *OTCClusterReconciler) reconcileNormal(ctx context.Context, clusterScope
 		return ctrl.Result{}, err
 	}
 
-	if err := runNetworkStage(otcCluster, clusterScope.Name(), "subnets", infrav1.ConditionSubnetsReady, func() error {
+	if err := runNetworkStage(ctx, otcCluster, clusterScope.Name(), "subnets", infrav1.ConditionSubnetsReady, func() error {
 		subnets, err := networking.ReconcileSubnets(clusterScope, otcCluster.Status.Network.VPCID)
 		if err != nil {
 			return err
@@ -208,7 +209,7 @@ func (r *OTCClusterReconciler) reconcileNormal(ctx context.Context, clusterScope
 		return ctrl.Result{}, err
 	}
 
-	if err := runNetworkStage(otcCluster, clusterScope.Name(), "security groups", infrav1.ConditionSecurityGroupsReady, func() error {
+	if err := runNetworkStage(ctx, otcCluster, clusterScope.Name(), "security groups", infrav1.ConditionSecurityGroupsReady, func() error {
 		securityGroups, err := networking.ReconcileSecurityGroups(clusterScope)
 		if err != nil {
 			return err
@@ -233,7 +234,7 @@ func (r *OTCClusterReconciler) reconcileNormal(ctx context.Context, clusterScope
 	// Secret is written; existence is checked implicitly at machine create).
 	if otcCluster.Spec.SSHKeyName == nil {
 		if _, err := compute.ReconcileKeyPair(ctx, clusterScope); err != nil {
-			klog.ErrorS(err, "Failed to reconcile keypair", "cluster", clusterScope.Name())
+			log.Error(err, "Failed to reconcile keypair", "cluster", clusterScope.Name())
 			return ctrl.Result{}, fmt.Errorf("failed to reconcile keypair: %w", err)
 		}
 	}
@@ -247,43 +248,28 @@ func (r *OTCClusterReconciler) reconcileNormal(ctx context.Context, clusterScope
 	// Reconcile control plane Elastic IP. Persists status.FIP immediately
 	// to prevent duplicate allocation on watch-triggered re-reconciles.
 	if err := networkSvc.ReconcileControlPlaneFIP(ctx); err != nil {
-		klog.ErrorS(err, "Failed to reconcile control plane EIP", "cluster", clusterScope.Name())
+		log.Error(err, "Failed to reconcile control plane EIP", "cluster", clusterScope.Name())
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile control plane EIP: %w", err)
 	}
 
-	lbRes, lbStop, lbErr := applyControlPlaneLBOutcome(otcCluster, networkSvc.ReconcileControlPlaneLB(ctx))
-	if lbStop {
-		return lbRes, lbErr
+	// Opt-in control-plane LB and cluster-scoped NAT egress (gateway +
+	// dedicated EIP + SNAT rule) are both asynchronously provisioned OTC
+	// resources; each step inside them persists status immediately, like
+	// ReconcileControlPlaneFIP. A disabled stage is skipped entirely and
+	// gets no condition (setReadyCondition ignores absent ones).
+	if otcCluster.Spec.ControlPlaneLBEnabled() {
+		if res, stop, err := applyProvisioningOutcome(ctx, otcCluster, infrav1.ConditionControlPlaneLoadBalancerReady,
+			networkSvc.ReconcileControlPlaneLB(ctx)); stop {
+			return res, err
+		}
 	}
-
-	// Reconcile cluster-scoped NAT egress (gateway + dedicated EIP + SNAT rule).
-	// Each step persists status immediately, like reconcileControlPlaneFIP.
-	// Spec.Network.SkipNATGateway turns this off for dev/test (workers use
+	// Spec.Network.SkipNATGateway turns NAT off for dev/test (workers use
 	// per-machine FIPs instead of shared NAT egress).
 	if otcCluster.Spec.Network.SkipNATGateway {
-		klog.InfoS("NAT gateway reconcile skipped per Spec.Network.SkipNATGateway", "cluster", clusterScope.Name())
-	} else if err := networkSvc.ReconcileNATGateway(ctx); err != nil {
-		// NAT gateway provisioning is async (~30-90s). Quiet requeue while
-		// waiting for ACTIVE instead of an exponential-backoff error retry.
-		if rl, ok := networking.AsRetryLater(err); ok {
-			klog.InfoS("NAT gateway not yet ACTIVE, requeueing", "cluster", clusterScope.Name())
-			setClusterCondition(otcCluster, infrav1.ConditionNATGatewayReady, metav1.ConditionFalse, infrav1.ReasonProvisioning, rl.Msg)
-			return ctrl.Result{RequeueAfter: rl.After}, nil
-		}
-		// Definitive failure (ERROR / stuck >10m). setNATGatewayTimeoutCondition
-		// already set NATGatewayReady=False(ProvisioningTimeout); stop reconciling
-		// NAT, leave Status.Ready=false. Operator deletes the OTCCluster to retry.
-		if errors.Is(err, networking.ErrNATGatewayTimedOut) {
-			markClusterFailed(otcCluster, fmt.Sprintf(
-				"NAT gateway provisioning timed out (stuck >%s); delete the OTCCluster to retry",
-				networking.NATProvisioningTimeout))
-			return ctrl.Result{}, nil
-		}
-		klog.ErrorS(err, "Failed to reconcile NAT gateway", "cluster", clusterScope.Name())
-		setClusterCondition(otcCluster, infrav1.ConditionNATGatewayReady, metav1.ConditionFalse, infrav1.ReasonReconcileFailed, err.Error())
-		return ctrl.Result{}, fmt.Errorf("failed to reconcile NAT gateway: %w", err)
-	} else {
-		setClusterCondition(otcCluster, infrav1.ConditionNATGatewayReady, metav1.ConditionTrue, infrav1.ReasonReconciled, "")
+		log.Info("NAT gateway reconcile skipped per Spec.Network.SkipNATGateway", "cluster", clusterScope.Name())
+	} else if res, stop, err := applyProvisioningOutcome(ctx, otcCluster, infrav1.ConditionNATGatewayReady,
+		networkSvc.ReconcileNATGateway(ctx)); stop {
+		return res, err
 	}
 
 	// CAPI contract: write the control-plane endpoint to InfraCluster.Spec
@@ -312,7 +298,7 @@ func (r *OTCClusterReconciler) reconcileNormal(ctx context.Context, clusterScope
 				"OTCCluster infrastructure ready; control-plane endpoint %s", otcCluster.Spec.ControlPlaneEndpoint.Host)
 		}
 		otcCluster.Status.Ready = true
-		klog.InfoS("OTCCluster infrastructure ready", "cluster", clusterScope.Name(),
+		log.Info("OTCCluster infrastructure ready", "cluster", clusterScope.Name(),
 			"endpoint", otcCluster.Spec.ControlPlaneEndpoint.Host)
 	}
 
@@ -325,43 +311,39 @@ func (r *OTCClusterReconciler) reconcileNormal(ctx context.Context, clusterScope
 	return r.addonConfigTail(ctx, clusterScope)
 }
 
-// applyControlPlaneLBOutcome maps ReconcileControlPlaneLB's outcome onto the
-// reconcile contract and the ControlPlaneLoadBalancerReady condition.
-// stop=true means reconcileNormal must return (res, err) immediately.
-// Outcomes, top to bottom:
-//  1. Timed-out sentinel — definitive failure. Handled FIRST because the
-//     service already set ControlPlaneLoadBalancerReady=False(ProvisioningTimeout)
-//     and the condition switch below would overwrite it (its default branch
-//     would flip it to True/Reconciled). Stop reconciling clean, leave
-//     Status.Ready=false; operator deletes the OTCCluster to retry.
-//  2. RetryLater — still provisioning: requeue + Provisioning condition.
+// applyProvisioningOutcome maps the outcome of an asynchronously provisioned
+// stage (NAT gateway, control-plane LB) onto the reconcile contract and the
+// stage's condition. stop=true means reconcileNormal must return (res, err)
+// immediately. Outcomes, top to bottom:
+//  1. ProvisioningTimeoutError — definitive failure. The service already set
+//     condType=False(ProvisioningTimeout), so the condition is left alone
+//     (a True/Reconciled default would overwrite it). Record the terminal
+//     failure, stop clean, leave Status.Ready=false; operator deletes the
+//     OTCCluster to retry.
+//  2. RetryLater — still provisioning (async, ~30-90s): quiet requeue with a
+//     Provisioning condition instead of an exponential-backoff error retry.
 //  3. Any other error — ReconcileFailed condition, propagate.
 //  4. nil — condition True, continue.
-func applyControlPlaneLBOutcome(otcCluster *infrav1.OTCCluster, svcErr error) (ctrl.Result, bool, error) {
-	if errors.Is(svcErr, networking.ErrLoadBalancerTimedOut) {
+func applyProvisioningOutcome(ctx context.Context, otcCluster *infrav1.OTCCluster, condType string, err error) (ctrl.Result, bool, error) {
+	log := ctrl.LoggerFrom(ctx)
+	if timedOut, ok := errors.AsType[*networking.ProvisioningTimeoutError](err); ok {
 		markClusterFailed(otcCluster, fmt.Sprintf(
-			"control-plane load balancer provisioning timed out (stuck >%s); delete the OTCCluster to retry",
-			networking.LBProvisioningTimeout))
+			"%s provisioning timed out (stuck >%s); delete the OTCCluster to retry",
+			timedOut.Resource, timedOut.Timeout))
 		return ctrl.Result{}, true, nil
 	}
-	var lbRes ctrl.Result
-	var lbErr error
-	if rl, ok := networking.AsRetryLater(svcErr); ok {
-		lbRes = ctrl.Result{RequeueAfter: rl.After}
-	} else {
-		lbErr = svcErr
+	if rl, ok := networking.AsRetryLater(err); ok {
+		log.Info("Stage still provisioning, requeueing", "cluster", otcCluster.Name, "condition", condType, "reason", rl.Msg)
+		setClusterCondition(otcCluster, condType, metav1.ConditionFalse, infrav1.ReasonProvisioning, rl.Msg)
+		return ctrl.Result{RequeueAfter: rl.After}, true, nil
 	}
-	if controlPlaneLBEnabled(otcCluster) {
-		switch {
-		case lbErr != nil:
-			setClusterCondition(otcCluster, infrav1.ConditionControlPlaneLoadBalancerReady, metav1.ConditionFalse, infrav1.ReasonReconcileFailed, lbErr.Error())
-		case !lbRes.IsZero():
-			setClusterCondition(otcCluster, infrav1.ConditionControlPlaneLoadBalancerReady, metav1.ConditionFalse, infrav1.ReasonProvisioning, "control-plane load balancer provisioning")
-		default:
-			setClusterCondition(otcCluster, infrav1.ConditionControlPlaneLoadBalancerReady, metav1.ConditionTrue, infrav1.ReasonReconciled, "")
-		}
+	if err != nil {
+		log.Error(err, "Failed to reconcile stage", "cluster", otcCluster.Name, "condition", condType)
+		setClusterCondition(otcCluster, condType, metav1.ConditionFalse, infrav1.ReasonReconcileFailed, err.Error())
+		return ctrl.Result{}, true, err
 	}
-	return lbRes, lbErr != nil || !lbRes.IsZero(), lbErr
+	setClusterCondition(otcCluster, condType, metav1.ConditionTrue, infrav1.ReasonReconciled, "")
+	return ctrl.Result{}, false, nil
 }
 
 // runNetworkStage executes one core-network stage (VPC/subnets/security
@@ -369,9 +351,10 @@ func applyControlPlaneLBOutcome(otcCluster *infrav1.OTCCluster, svcErr error) (c
 // error/condition choreography — log, False(ReconcileFailed) condition,
 // wrapped error on failure; True(Reconciled) condition on success — lives
 // here exactly once.
-func runNetworkStage(otcCluster *infrav1.OTCCluster, clusterName, name, condType string, fn func() error) error {
+func runNetworkStage(ctx context.Context, otcCluster *infrav1.OTCCluster, clusterName, name, condType string, fn func() error) error {
+	log := ctrl.LoggerFrom(ctx)
 	if err := fn(); err != nil {
-		klog.ErrorS(err, "Failed to reconcile "+name, "cluster", clusterName)
+		log.Error(err, "Failed to reconcile "+name, "cluster", clusterName)
 		setClusterCondition(otcCluster, condType, metav1.ConditionFalse, infrav1.ReasonReconcileFailed, err.Error())
 		return fmt.Errorf("failed to reconcile %s: %w", name, err)
 	}
@@ -394,16 +377,12 @@ func markClusterFailed(otcCluster *infrav1.OTCCluster, message string) {
 
 // buildFailureDomains turns the configured AZ list into the CAPI failure-domain
 // map published on OTCCluster.Status.FailureDomains. Every AZ is marked
-// control-plane-suitable. When spec is empty, a single domain "<region>-01" is
-// returned (preserves the prior single-AZ, no-spread behaviour); region falls
-// back to "eu-de" when unset.
+// control-plane-suitable. When spec is empty, the region's default AZ is the
+// single domain (preserves the prior single-AZ, no-spread behaviour).
 func buildFailureDomains(spec []string, region string) map[string]infrav1.FailureDomain {
 	azs := spec
 	if len(azs) == 0 {
-		if region == "" {
-			region = "eu-de"
-		}
-		azs = []string{region + "-01"}
+		azs = []string{cloud.DefaultAvailabilityZone(region)}
 	}
 	cpTrue := true
 	domains := make(map[string]infrav1.FailureDomain, len(azs))
@@ -417,9 +396,10 @@ func buildFailureDomains(spec []string, region string) map[string]infrav1.Failur
 }
 
 func (r *OTCClusterReconciler) reconcileDelete(ctx context.Context, clusterScope *scope.ClusterScope) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
 	otcCluster := clusterScope.OTCCluster
 
-	klog.InfoS("Deleting OTCCluster", "cluster", clusterScope.Name())
+	log.Info("Deleting OTCCluster", "cluster", clusterScope.Name())
 
 	// Best-effort: delete the ECS anti-affinity server groups created for this
 	// cluster's pools. CAPI deletes Machines (and their ECS instances) before
@@ -427,7 +407,7 @@ func (r *OTCClusterReconciler) reconcileDelete(ctx context.Context, clusterScope
 	// non-billable, so log-and-continue like the other orphan-tolerant steps.
 	// Uses the CAPI namespace + Cluster.Name, matching ServerGroupNameForMachine.
 	if err := compute.DeleteServerGroupsForCluster(clusterScope.OTCClient, clusterScope.Namespace(), clusterScope.Cluster.Name); err != nil {
-		klog.ErrorS(err, "Failed to delete anti-affinity server groups, continuing", "cluster", clusterScope.Name())
+		log.Error(err, "Failed to delete anti-affinity server groups, continuing", "cluster", clusterScope.Name())
 	}
 
 	// networkSvc orchestrates the cloud-networking teardown (security groups,
@@ -449,7 +429,7 @@ func (r *OTCClusterReconciler) reconcileDelete(ctx context.Context, clusterScope
 	// generated Secret never existed for it either).
 	if clusterScope.OTCCluster.Spec.SSHKeyName == nil {
 		if err := compute.DeleteKeyPairAndSecret(ctx, clusterScope); err != nil {
-			klog.ErrorS(err, "Failed to delete keypair/SSH secret, continuing", "cluster", clusterScope.Name())
+			log.Error(err, "Failed to delete keypair/SSH secret, continuing", "cluster", clusterScope.Name())
 		}
 	}
 
@@ -464,7 +444,7 @@ func (r *OTCClusterReconciler) reconcileDelete(ctx context.Context, clusterScope
 		return ctrl.Result{}, fmt.Errorf("failed to remove finalizer: %w", err)
 	}
 
-	klog.InfoS("OTCCluster deleted", "cluster", clusterScope.Name())
+	log.Info("OTCCluster deleted", "cluster", clusterScope.Name())
 	return ctrl.Result{}, nil
 }
 
@@ -490,13 +470,13 @@ func (r *OTCClusterReconciler) ensureFinalizers(ctx context.Context, otcCluster 
 // Secret referenced by the cluster's identityRef. Idempotent; no-op without an
 // identityRef.
 func (r *OTCClusterReconciler) ensureCredentialsSecretFinalizer(ctx context.Context, otcCluster *infrav1.OTCCluster) error {
-	key, ok := scope.IdentitySecretKey(otcCluster)
-	if !ok {
+	log := ctrl.LoggerFrom(ctx)
+	if otcCluster.Spec.IdentityRef == nil {
 		return nil
 	}
-	secret := &corev1.Secret{}
-	if err := r.Get(ctx, key, secret); err != nil {
-		return fmt.Errorf("failed to get credentials secret %s: %w", key, err)
+	secret, err := credentialsSecretFor(ctx, r.Client, otcCluster)
+	if err != nil {
+		return err
 	}
 	if controllerutil.ContainsFinalizer(secret, credentialsSecretFinalizer) {
 		return nil
@@ -504,9 +484,9 @@ func (r *OTCClusterReconciler) ensureCredentialsSecretFinalizer(ctx context.Cont
 	base := secret.DeepCopy()
 	controllerutil.AddFinalizer(secret, credentialsSecretFinalizer)
 	if err := r.Patch(ctx, secret, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("failed to add finalizer to credentials secret %s: %w", key, err)
+		return fmt.Errorf("failed to add finalizer to credentials secret %s: %w", client.ObjectKeyFromObject(secret), err)
 	}
-	klog.InfoS("Protected credentials secret with finalizer", "secret", key.String(), "cluster", otcCluster.Name)
+	log.Info("Protected credentials secret with finalizer", "secret", client.ObjectKeyFromObject(secret), "cluster", otcCluster.Name)
 	return nil
 }
 
@@ -515,6 +495,7 @@ func (r *OTCClusterReconciler) ensureCredentialsSecretFinalizer(ctx context.Cont
 // it (clusters may share one credentials Secret). Tolerates an already-deleted
 // Secret.
 func (r *OTCClusterReconciler) releaseCredentialsSecretFinalizer(ctx context.Context, otcCluster *infrav1.OTCCluster) error {
+	log := ctrl.LoggerFrom(ctx)
 	key, ok := scope.IdentitySecretKey(otcCluster)
 	if !ok {
 		return nil
@@ -528,7 +509,7 @@ func (r *OTCClusterReconciler) releaseCredentialsSecretFinalizer(ctx context.Con
 		if ref == self {
 			continue
 		}
-		klog.InfoS("Credentials secret still referenced by another OTCCluster; keeping finalizer",
+		log.Info("Credentials secret still referenced by another OTCCluster; keeping finalizer",
 			"secret", key.String(), "referencedBy", ref.String())
 		return nil
 	}
@@ -544,7 +525,7 @@ func (r *OTCClusterReconciler) releaseCredentialsSecretFinalizer(ctx context.Con
 	if err := r.Patch(ctx, secret, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("failed to remove finalizer from credentials secret %s: %w", key, err)
 	}
-	klog.InfoS("Released credentials secret finalizer", "secret", key.String(), "cluster", otcCluster.Name)
+	log.Info("Released credentials secret finalizer", "secret", key.String(), "cluster", otcCluster.Name)
 	return nil
 }
 

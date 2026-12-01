@@ -23,15 +23,17 @@ import (
 	"strings"
 	"testing"
 
+	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
 	golangsdk "github.com/opentelekomcloud/gophertelekomcloud"
 )
 
-func elbV2TestClient(srv *httptest.Server) *cloud.Client {
-	return &cloud.Client{LoadBalancerV2: &golangsdk.ServiceClient{
+// sharedBackend binds the shared (Neutron LBaaS v2) backend to the fake server.
+func sharedBackend(srv *httptest.Server) lbBackend {
+	return backendForType(&cloud.Client{LoadBalancerV2: &golangsdk.ServiceClient{
 		ProviderClient: &golangsdk.ProviderClient{},
 		Endpoint:       srv.URL + "/",
-	}}
+	}}, infrav1.LoadBalancerTypeShared)
 }
 
 func TestCreateSharedControlPlaneLB(t *testing.T) {
@@ -64,7 +66,7 @@ func TestCreateSharedControlPlaneLB(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	lb, err := CreateSharedControlPlaneLB(elbV2TestClient(srv), "test-cp", "nsubnet")
+	lb, err := sharedBackend(srv).create(lbCreateParams{Name: "test-cp", NeutronSubnetID: "nsubnet"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -74,10 +76,10 @@ func TestCreateSharedControlPlaneLB(t *testing.T) {
 }
 
 func TestCreateSharedControlPlaneLBRequiresArgs(t *testing.T) {
-	if _, err := CreateSharedControlPlaneLB(&cloud.Client{}, "n", ""); err == nil {
+	if _, err := (sharedV2Backend{}).create(lbCreateParams{Name: "n"}); err == nil {
 		t.Fatal("expected error on empty neutronSubnetID")
 	}
-	if _, err := CreateSharedControlPlaneLB(&cloud.Client{}, "", "nsubnet"); err == nil {
+	if _, err := (sharedV2Backend{}).create(lbCreateParams{NeutronSubnetID: "nsubnet"}); err == nil {
 		t.Fatal("expected error on empty name")
 	}
 }
@@ -102,7 +104,7 @@ func TestCreateSharedListenerPostsToV2(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	id, err := CreateSharedListener(elbV2TestClient(srv), "lb-shared-1", "test-cp")
+	id, err := sharedBackend(srv).createListener("lb-shared-1", "test-cp")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -117,9 +119,7 @@ func TestCreateSharedListenerPostsToV2(t *testing.T) {
 // assertLBDeleteCascadeOrderAndEndpoints. This locks the teardown cascade
 // that was previously only validated by a live E2E run.
 func TestSharedDeleteCascadeOrderAndEndpoints(t *testing.T) {
-	assertLBDeleteCascadeOrderAndEndpoints(t, elbV2TestClient,
-		DeleteSharedHealthMonitor, DeleteSharedPool, DeleteSharedListener,
-		DeleteSharedLoadBalancer,
+	assertLBDeleteCascadeOrderAndEndpoints(t, sharedBackend,
 		[]string{
 			"/lbaas/healthmonitors/mon-1",
 			"/lbaas/pools/pool-1",
@@ -136,31 +136,13 @@ func TestSharedDelete404Tolerant(t *testing.T) {
 		http.Error(w, `{"code":"404"}`, http.StatusNotFound)
 	}))
 	defer srv.Close()
-	c := elbV2TestClient(srv)
-
-	if err := DeleteSharedHealthMonitor(c, "mon-1"); err != nil {
-		t.Errorf("monitor delete should tolerate 404, got %v", err)
-	}
-	if err := DeleteSharedPool(c, "pool-1"); err != nil {
-		t.Errorf("pool delete should tolerate 404, got %v", err)
-	}
-	if err := DeleteSharedListener(c, "lsn-1"); err != nil {
-		t.Errorf("listener delete should tolerate 404, got %v", err)
-	}
-	if err := DeleteSharedLoadBalancer(c, "lb-1"); err != nil {
-		t.Errorf("lb delete should tolerate 404, got %v", err)
-	}
-	if err := DeleteSharedPoolMember(c, "pool-1", "mem-1"); err != nil {
-		t.Errorf("member delete should tolerate 404, got %v", err)
-	}
+	assertLBDelete404Tolerant(t, sharedBackend(srv))
 }
 
 // TestSharedDeleteEmptyIDNoOp covers the shared (v2) backend's empty-id
 // guards; see assertLBDeleteEmptyIDNoOp for the contract.
 func TestSharedDeleteEmptyIDNoOp(t *testing.T) {
-	assertLBDeleteEmptyIDNoOp(t, elbV2TestClient,
-		DeleteSharedHealthMonitor, DeleteSharedPool, DeleteSharedListener,
-		DeleteSharedLoadBalancer, DeleteSharedPoolMember)
+	assertLBDeleteEmptyIDNoOp(t, sharedBackend)
 }
 
 // TestDeleteSharedLoadBalancerPropagatesError proves a non-404 failure surfaces
@@ -173,7 +155,7 @@ func TestDeleteSharedLoadBalancerPropagatesError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if err := DeleteSharedLoadBalancer(elbV2TestClient(srv), "lb-1"); err == nil {
+	if err := sharedBackend(srv).deleteLoadBalancer("lb-1"); err == nil {
 		t.Fatal("expected non-404 error to propagate, got nil")
 	}
 }

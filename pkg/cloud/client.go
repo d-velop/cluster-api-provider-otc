@@ -26,6 +26,20 @@ import (
 	"github.com/opentelekomcloud/gophertelekomcloud/openstack"
 )
 
+// DefaultRegion is the OTC region assumed when none is configured.
+const DefaultRegion = "eu-de"
+
+// DefaultAvailabilityZone returns the first AZ of region ("eu-de" ->
+// "eu-de-01"), falling back to DefaultRegion when region is empty. Used
+// wherever a single AZ must be chosen and the spec names none (failure
+// domains, control-plane LB placement).
+func DefaultAvailabilityZone(region string) string {
+	if region == "" {
+		region = DefaultRegion
+	}
+	return region + "-01"
+}
+
 // Credentials holds OTC authentication details
 type Credentials struct {
 	AccessKey   string
@@ -37,10 +51,6 @@ type Credentials struct {
 	// credentials (e.g. from `otc-auth temp-access-token`). Optional: leave
 	// empty for permanent AK/SK — auth behavior is then unchanged.
 	SecurityToken string
-	// ProjectID is populated post-authentication from the provider client
-	// (= OTC "tenant_id"). Used as the TenantID field in resource CreateOpts
-	// where the OTC SDK accepts/expects it.
-	ProjectID string
 }
 
 // Client wraps OTC service clients
@@ -136,8 +146,6 @@ func NewClient(creds Credentials) (*Client, error) {
 			return nil
 		},
 	}
-
-	creds.ProjectID = provider.ProjectID
 
 	compute, err := openstack.NewComputeV2(provider, golangsdk.EndpointOpts{Region: creds.Region})
 	if err != nil {

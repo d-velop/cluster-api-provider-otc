@@ -79,9 +79,6 @@ func ServerGroupNameForMachine(namespace, clusterName string, machine *clusterv1
 // so a burst of one pool's machines converges on a single group rather than
 // creating duplicates that would fragment anti-affinity membership.
 func FindOrCreateServerGroup(client *cloud.Client, name, policy string) (string, error) {
-	if client == nil || client.Compute == nil {
-		return "", fmt.Errorf("OTC compute (Nova) client not initialized")
-	}
 	if name == "" || policy == "" {
 		return "", fmt.Errorf("server group name and policy are required")
 	}
@@ -122,9 +119,6 @@ func FindOrCreateServerGroup(client *cloud.Client, name, policy string) (string,
 // literally named "<other>-md-..."; avoid that.) 404-tolerant; attempts every
 // match and returns the first non-404 error.
 func DeleteServerGroupsForCluster(client *cloud.Client, namespace, clusterName string) error {
-	if client == nil || client.Compute == nil {
-		return fmt.Errorf("OTC compute (Nova) client not initialized")
-	}
 	if namespace == "" || clusterName == "" {
 		return nil
 	}

@@ -54,24 +54,37 @@ const StatusError = "ERROR"
 // without ACTIVE, the reconciler stops retrying and surfaces a Condition.
 const NATProvisioningTimeout = 10 * time.Minute
 
-// ErrNATGatewayTimedOut signals the caller that the NAT gateway is
-// definitively stuck (ERROR or PENDING_CREATE > NATProvisioningTimeout). The
-// Condition is already set by the time this is returned; the caller stops
-// reconciling NAT and leaves Status.Ready=false. Operator must delete the
-// OTCCluster to retry.
-var ErrNATGatewayTimedOut = fmt.Errorf("NAT gateway provisioning timed out")
-
 // LBProvisioningTimeout bounds how long the control-plane LB (either backend)
 // may sit in a non-ACTIVE PENDING_* state before the reconciler stops
 // requeuing and fails loud. Matches NATProvisioningTimeout.
 const LBProvisioningTimeout = 10 * time.Minute
 
-// ErrLoadBalancerTimedOut signals the caller that the control-plane LB is
-// definitively stuck (ERROR or PENDING_* past LBProvisioningTimeout). The
-// Condition is already set by the time this is returned; the caller stops
-// reconciling the LB and leaves Status.Ready=false. Operator must delete the
-// OTCCluster to retry.
-var ErrLoadBalancerTimedOut = fmt.Errorf("control-plane load balancer provisioning timed out")
+// ProvisioningTimeoutError signals the caller that an asynchronously
+// provisioned OTC resource is definitively stuck (ERROR, or PENDING_* past
+// its Timeout). The stage's Condition is already set to
+// False(ProvisioningTimeout) by the time this is returned; the caller records
+// the terminal failure, stops reconciling the stage, and leaves
+// Status.Ready=false. Operator must delete the OTCCluster to retry.
+//
+// The two instances below are the sentinels callers match with errors.Is.
+type ProvisioningTimeoutError struct {
+	// Resource is the human-facing resource name ("NAT gateway").
+	Resource string
+	// Timeout is how long the resource may provision before it counts as stuck.
+	Timeout time.Duration
+}
+
+// Error implements the error interface.
+func (e *ProvisioningTimeoutError) Error() string { return e.Resource + " provisioning timed out" }
+
+// ErrNATGatewayTimedOut is the ProvisioningTimeoutError for the NAT gateway stage.
+var ErrNATGatewayTimedOut = &ProvisioningTimeoutError{Resource: "NAT gateway", Timeout: NATProvisioningTimeout}
+
+// ErrLoadBalancerTimedOut is the ProvisioningTimeoutError for the control-plane LB stage.
+var ErrLoadBalancerTimedOut = &ProvisioningTimeoutError{
+	Resource: "control-plane load balancer",
+	Timeout:  LBProvisioningTimeout,
+}
 
 // RetryLaterError signals the caller to requeue after a bounded delay rather
 // than treat this as a Reconcile error (which would trigger exponential
@@ -89,8 +102,7 @@ func (e *RetryLaterError) Error() string { return e.Msg }
 // callers can recover the retry delay even when the error was wrapped (e.g.
 // via fmt.Errorf("...: %w", ...)).
 func AsRetryLater(err error) (*RetryLaterError, bool) {
-	var rl *RetryLaterError
-	if errors.As(err, &rl) {
+	if rl, ok := errors.AsType[*RetryLaterError](err); ok {
 		return rl, true
 	}
 	return nil, false

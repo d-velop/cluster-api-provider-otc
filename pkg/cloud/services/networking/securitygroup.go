@@ -22,11 +22,21 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/utils/ptr"
+
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/scope"
 	golangsdk "github.com/opentelekomcloud/gophertelekomcloud"
 	"github.com/opentelekomcloud/gophertelekomcloud/openstack/networking/v2/extensions/security/groups"
 	"github.com/opentelekomcloud/gophertelekomcloud/openstack/networking/v2/extensions/security/rules"
+)
+
+// Rule vocabulary for the default security groups.
+const (
+	// anyIPv4CIDR is the "from anywhere" remote prefix for ingress rules.
+	anyIPv4CIDR = "0.0.0.0/0"
+	// protocolTCP is the Neutron protocol string for TCP rules.
+	protocolTCP = "tcp"
 )
 
 // selfSecurityGroup is the sentinel RemoteGroupID that resolves to the security
@@ -42,17 +52,12 @@ func isSecurityGroupInUseError(err error) bool {
 
 // ReconcileSecurityGroups ensures security groups exist for the cluster
 func ReconcileSecurityGroups(clusterScope *scope.ClusterScope) ([]infrav1.SecurityGroupSpec, error) {
-	if clusterScope.OTCClient == nil {
-		return nil, fmt.Errorf("OTC client not initialized")
-	}
-
 	sgSpecs := clusterScope.OTCCluster.Spec.Network.SecurityGroups
 	if len(sgSpecs) == 0 {
 		// Create default security groups if none specified.
 		// Pass the LB toggle so the health-check SG rule is added when enabled.
-		lbEnabled := clusterScope.OTCCluster.Spec.ControlPlaneLoadBalancer != nil &&
-			clusterScope.OTCCluster.Spec.ControlPlaneLoadBalancer.Enabled
-		sgSpecs = getDefaultSecurityGroups(clusterScope.Cluster.Name, lbEnabled,
+		sgSpecs = getDefaultSecurityGroups(clusterScope.Cluster.Name,
+			clusterScope.OTCCluster.Spec.ControlPlaneLBEnabled(),
 			clusterScope.OTCCluster.Spec.ControlPlaneAllowedCIDRs)
 	}
 
@@ -300,10 +305,6 @@ func findSecurityGroupByName(clusterScope *scope.ClusterScope, name string) (str
 // the reconciler, whose exponential backoff drives further retries — a long
 // synchronous wait here (formerly up to 3 min) stalls the reconcile worker.
 func DeleteSecurityGroup(clusterScope *scope.ClusterScope, sgID string) error {
-	if clusterScope.OTCClient == nil {
-		return fmt.Errorf("OTC client not initialized")
-	}
-
 	if sgID == "" {
 		return nil
 	}
@@ -341,16 +342,16 @@ func getDefaultSecurityGroups(
 	clusterName string, lbEnabled bool, apiAllowedCIDRs []string,
 ) []infrav1.SecurityGroupSpec {
 	if len(apiAllowedCIDRs) == 0 {
-		apiAllowedCIDRs = []string{"0.0.0.0/0"}
+		apiAllowedCIDRs = []string{anyIPv4CIDR}
 	}
 	cpRules := make([]infrav1.SecurityGroupRule, 0, len(apiAllowedCIDRs)+5)
 	for _, cidr := range apiAllowedCIDRs {
 		// Kubernetes API
 		cpRules = append(cpRules, infrav1.SecurityGroupRule{
 			Direction:      infrav1.RuleDirectionIngress,
-			Protocol:       "tcp",
-			PortRangeMin:   int32Ptr(6443),
-			PortRangeMax:   int32Ptr(6443),
+			Protocol:       protocolTCP,
+			PortRangeMin:   ptr.To[int32](6443),
+			PortRangeMax:   ptr.To[int32](6443),
 			RemoteIPPrefix: cidr,
 		})
 	}
@@ -358,9 +359,9 @@ func getDefaultSecurityGroups(
 		// OTC ELB health-check probes originate from 100.125.0.0/16.
 		cpRules = append(cpRules, infrav1.SecurityGroupRule{
 			Direction:      infrav1.RuleDirectionIngress,
-			Protocol:       "tcp",
-			PortRangeMin:   int32Ptr(6443),
-			PortRangeMax:   int32Ptr(6443),
+			Protocol:       protocolTCP,
+			PortRangeMin:   ptr.To[int32](6443),
+			PortRangeMax:   ptr.To[int32](6443),
 			RemoteIPPrefix: "100.125.0.0/16",
 		})
 	}
@@ -368,9 +369,9 @@ func getDefaultSecurityGroups(
 		// etcd client + peer — node-to-node among control-plane nodes only.
 		infrav1.SecurityGroupRule{
 			Direction:     infrav1.RuleDirectionIngress,
-			Protocol:      "tcp",
-			PortRangeMin:  int32Ptr(2379),
-			PortRangeMax:  int32Ptr(2380),
+			Protocol:      protocolTCP,
+			PortRangeMin:  ptr.To[int32](2379),
+			PortRangeMax:  ptr.To[int32](2380),
 			RemoteGroupID: selfSecurityGroup,
 		},
 		// kubelet API — node-to-node among control-plane nodes. Required for
@@ -380,18 +381,18 @@ func getDefaultSecurityGroups(
 		// members Unhealthy/Unknown and KCP loops on preflight checks.
 		infrav1.SecurityGroupRule{
 			Direction:     infrav1.RuleDirectionIngress,
-			Protocol:      "tcp",
-			PortRangeMin:  int32Ptr(10250),
-			PortRangeMax:  int32Ptr(10250),
+			Protocol:      protocolTCP,
+			PortRangeMin:  ptr.To[int32](10250),
+			PortRangeMax:  ptr.To[int32](10250),
 			RemoteGroupID: selfSecurityGroup,
 		},
 		// SSH
 		infrav1.SecurityGroupRule{
 			Direction:      infrav1.RuleDirectionIngress,
-			Protocol:       "tcp",
-			PortRangeMin:   int32Ptr(22),
-			PortRangeMax:   int32Ptr(22),
-			RemoteIPPrefix: "0.0.0.0/0",
+			Protocol:       protocolTCP,
+			PortRangeMin:   ptr.To[int32](22),
+			PortRangeMax:   ptr.To[int32](22),
+			RemoteIPPrefix: anyIPv4CIDR,
 		},
 	)
 	return []infrav1.SecurityGroupSpec{
@@ -417,24 +418,20 @@ func getDefaultSecurityGroups(
 				// Node ports
 				{
 					Direction:      infrav1.RuleDirectionIngress,
-					Protocol:       "tcp",
-					PortRangeMin:   int32Ptr(30000),
-					PortRangeMax:   int32Ptr(32767),
-					RemoteIPPrefix: "0.0.0.0/0",
+					Protocol:       protocolTCP,
+					PortRangeMin:   ptr.To[int32](30000),
+					PortRangeMax:   ptr.To[int32](32767),
+					RemoteIPPrefix: anyIPv4CIDR,
 				},
 				// SSH
 				{
 					Direction:      infrav1.RuleDirectionIngress,
-					Protocol:       "tcp",
-					PortRangeMin:   int32Ptr(22),
-					PortRangeMax:   int32Ptr(22),
-					RemoteIPPrefix: "0.0.0.0/0",
+					Protocol:       protocolTCP,
+					PortRangeMin:   ptr.To[int32](22),
+					PortRangeMax:   ptr.To[int32](22),
+					RemoteIPPrefix: anyIPv4CIDR,
 				},
 			},
 		},
 	}
-}
-
-func int32Ptr(i int32) *int32 {
-	return &i
 }

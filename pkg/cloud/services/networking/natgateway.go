@@ -62,9 +62,6 @@ type NATGateway struct {
 // PENDING_CREATE indefinitely. This matches what terraform-provider-
 // opentelekomcloud passes: data.opentelekomcloud_vpc_subnet_v1.x.network_id.
 func CreateNATGateway(client *cloud.Client, name, vpcID, subnetID string) (NATGateway, error) {
-	if client == nil {
-		return NATGateway{}, fmt.Errorf("OTC client not initialized")
-	}
 	if vpcID == "" || subnetID == "" {
 		return NATGateway{}, fmt.Errorf("vpcID and subnetID are required")
 	}
@@ -98,9 +95,6 @@ func CreateNATGateway(client *cloud.Client, name, vpcID, subnetID string) (NATGa
 // status (e.g. after a Create that returned 500 but still created the resource).
 // Filters by name; returns the first match in the cluster's VPC.
 func FindNATGatewayByName(client *cloud.Client, name, vpcID string) (NATGateway, error) {
-	if client == nil {
-		return NATGateway{}, fmt.Errorf("OTC client not initialized")
-	}
 	pages, err := natgateways.List(client.NAT, natgateways.ListOpts{Name: name, RouterID: vpcID}).AllPages()
 	if err != nil {
 		return NATGateway{}, fmt.Errorf("failed to list NAT gateways: %w", err)
@@ -121,9 +115,6 @@ func FindNATGatewayByName(client *cloud.Client, name, vpcID string) (NATGateway,
 // Used for status polling — matches terraform-provider-opentelekomcloud's
 // waitForNatGatewayActive which also uses Get (not List) to poll.
 func GetNATGateway(client *cloud.Client, id string) (NATGateway, error) {
-	if client == nil {
-		return NATGateway{}, fmt.Errorf("OTC client not initialized")
-	}
 	g, err := natgateways.Get(client.NAT, id).Extract()
 	if err != nil {
 		return NATGateway{}, fmt.Errorf("failed to get NAT gateway %s: %w", id, err)
@@ -133,9 +124,6 @@ func GetNATGateway(client *cloud.Client, id string) (NATGateway, error) {
 
 // DeleteNATGateway removes the gateway. 404-tolerant.
 func DeleteNATGateway(client *cloud.Client, id string) error {
-	if client == nil {
-		return fmt.Errorf("OTC client not initialized")
-	}
 	return deleteIgnoring404("NAT gateway", id, func() error {
 		return natgateways.Delete(client.NAT, id).ExtractErr()
 	})
@@ -145,9 +133,6 @@ func DeleteNATGateway(client *cloud.Client, id string) error {
 // (typically the worker subnet). Pass either NetworkID or CIDR — we use CIDR
 // since the worker subnet's CIDR is what we already track in OTCCluster status.
 func CreateSNATRule(client *cloud.Client, gatewayID, eipID, sourceCIDR string) (string, error) {
-	if client == nil {
-		return "", fmt.Errorf("OTC client not initialized")
-	}
 	if gatewayID == "" || eipID == "" || sourceCIDR == "" {
 		return "", fmt.Errorf("gatewayID, eipID, and sourceCIDR are required")
 	}
@@ -167,9 +152,6 @@ func CreateSNATRule(client *cloud.Client, gatewayID, eipID, sourceCIDR string) (
 // FindSNATRule recovers an existing rule when status was lost. Matches by
 // gateway and EIP — sufficient since we create at most one per cluster.
 func FindSNATRule(client *cloud.Client, gatewayID, eipID string) (string, error) {
-	if client == nil {
-		return "", fmt.Errorf("OTC client not initialized")
-	}
 	list, err := snatrules.List(client.NAT, snatrules.ListOpts{NatGatewayId: gatewayID, FloatingIpId: eipID})
 	if err != nil {
 		return "", fmt.Errorf("failed to list SNAT rules: %w", err)
@@ -184,9 +166,6 @@ func FindSNATRule(client *cloud.Client, gatewayID, eipID string) (string, error)
 
 // DeleteSNATRule removes the rule. 404-tolerant.
 func DeleteSNATRule(client *cloud.Client, id string) error {
-	if client == nil {
-		return fmt.Errorf("OTC client not initialized")
-	}
 	return deleteIgnoring404("SNAT rule", id, func() error {
 		return snatrules.Delete(client.NAT, id)
 	})

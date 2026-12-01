@@ -82,8 +82,13 @@ func csiTestScope(t *testing.T, labeled bool, withIdentity bool) *scope.ClusterS
 			"projectName": []byte("eu-de_capi-dev"),
 		},
 	}
-	mgmt := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, otcCluster, credsSecret).Build()
-	return &scope.ClusterScope{Client: mgmt, Cluster: cluster, OTCCluster: otcCluster}
+	mgmt := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, otcCluster, credsSecret).
+		WithStatusSubresource(otcCluster).Build()
+	// The OTC client is injected (never used: every OTC lookup goes through
+	// a reconciler seam), so no identityRef is needed to build the scope.
+	return mustClusterScope(t, scope.ClusterScopeParams{
+		Client: mgmt, Cluster: cluster, OTCCluster: otcCluster, OTCClient: &cloud.Client{},
+	})
 }
 
 func TestReconcileCSIConfigSkipsUnlabeled(t *testing.T) {
@@ -96,7 +101,7 @@ func TestReconcileCSIConfigSkipsUnlabeled(t *testing.T) {
 			return nil, nil
 		},
 	}
-	requeue, err := r.reconcileCSIConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.csiAddon())
 	if err != nil || requeue {
 		t.Fatalf("unlabeled: requeue=%v err=%v, want false/nil", requeue, err)
 	}
@@ -114,7 +119,7 @@ func TestReconcileCSIConfigWritesSecret(t *testing.T) {
 			return workload, nil
 		},
 	}
-	requeue, err := r.reconcileCSIConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.csiAddon())
 	if err != nil || requeue {
 		t.Fatalf("write: requeue=%v err=%v, want false/nil", requeue, err)
 	}
@@ -149,7 +154,7 @@ func TestReconcileCSIConfigRequeuesWhileUnreachable(t *testing.T) {
 			return nil, fmt.Errorf("connection refused")
 		},
 	}
-	requeue, err := r.reconcileCSIConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.csiAddon())
 	if err != nil {
 		t.Fatalf("unreachable workload must not be an error, got %v", err)
 	}
@@ -168,7 +173,7 @@ func TestReconcileCSIConfigRequeuesWhileUnreachable(t *testing.T) {
 func TestReconcileCSIConfigMissingIdentityRefErrors(t *testing.T) {
 	cs := csiTestScope(t, true, false)
 	r := &OTCClusterReconciler{Recorder: record.NewFakeRecorder(24)}
-	_, err := r.reconcileCSIConfig(context.Background(), cs)
+	_, err := r.reconcileAddonConfig(context.Background(), cs, r.csiAddon())
 	if err == nil {
 		t.Fatal("expected an error when the OTCCluster has no identityRef")
 	}
@@ -186,7 +191,7 @@ func TestReconcileCSIConfigSkipsWhenConditionTrue(t *testing.T) {
 			return nil, nil
 		},
 	}
-	requeue, err := r.reconcileCSIConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.csiAddon())
 	if err != nil || requeue {
 		t.Fatalf("already-done: requeue=%v err=%v, want false/nil", requeue, err)
 	}
@@ -204,7 +209,7 @@ func TestReconcileCSIConfigRerendersOnCredentialRotation(t *testing.T) {
 			return workload, nil
 		},
 	}
-	if _, err := r.reconcileCSIConfig(context.Background(), cs); err != nil {
+	if _, err := r.reconcileAddonConfig(context.Background(), cs, r.csiAddon()); err != nil {
 		t.Fatalf("initial write: %v", err)
 	}
 	firstRevision := cs.OTCCluster.Status.CSIConfigCredentialsRevision
@@ -213,7 +218,7 @@ func TestReconcileCSIConfigRerendersOnCredentialRotation(t *testing.T) {
 	}
 
 	rotateCredentials(t, cs, "AKIA-ROTATED")
-	requeue, err := r.reconcileCSIConfig(context.Background(), cs)
+	requeue, err := r.reconcileAddonConfig(context.Background(), cs, r.csiAddon())
 	if err != nil || requeue {
 		t.Fatalf("post-rotation: requeue=%v err=%v, want false/nil", requeue, err)
 	}

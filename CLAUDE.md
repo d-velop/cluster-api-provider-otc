@@ -7,9 +7,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Kubernetes Cluster API (CAPI) infrastructure provider for Open Telekom Cloud (OTC). Provisions workload clusters on OTC infrastructure (ECS, VPC, ELB, Security Groups) via declarative CRDs.
 
 - **Module:** `github.com/d-velop/cluster-api-provider-otc`
-- **Go:** 1.25 (`go.mod`)
-- **CAPI:** `sigs.k8s.io/cluster-api v1.13.4` (Go types: `api/core/v1beta2`; our CRDs implement contract v1beta1, see `metadata.yaml`)
-- **controller-runtime:** `v0.23.3`
+- **Go:** 1.26 (`go.mod`)
+- **CAPI:** `sigs.k8s.io/cluster-api v1.14.4` + the separately versioned `sigs.k8s.io/cluster-api/api` module at the same tag (Go types: `api/core/v1beta2`; our CRDs implement contract v1beta1, see `metadata.yaml`)
+- **controller-runtime:** `v0.24.1` (k8s.io/* `v0.36.x` — the set CAPI v1.14 is built against; controller-runtime v0.25 needs k8s v0.37)
 - **Scaffold:** kubebuilder v4, single-group layout (`api/v1beta1`, `internal/controller`)
 - **OTC SDK:** `github.com/opentelekomcloud/gophertelekomcloud` (AK/SK auth)
 - **Status:** Functional provider, evaluation project — workload clusters are E2E-verified on real OTC; remaining work is packaging/release (public home, module rename), not core functionality. See `STATUS.md` for what's implemented vs. pending. Do not assume features listed in design docs are complete.
@@ -35,7 +35,7 @@ CAPI owner-reference flow: `Cluster` → `OTCCluster`, `Machine` → `OTCMachine
 
 ### Cloud layer (pkg/cloud)
 - `client.go` — thin wrapper producing authenticated `compute`, `network`, and ELB v3 service clients from AK/SK credentials. IAM endpoint derived per region: `iam.<region>.otc.t-systems.com/v3`.
-- `scope/` — `ClusterScope` / `MachineScope`: bundle CAPI + OTC objects + OTC client for a reconcile. `ClusterScope` lazily loads credentials from a Kubernetes Secret referenced by `OTCCluster.Spec.IdentityRef` (required keys: `accessKey`, `secretKey`, `domainName`; optional `projectName` — falls back to `Spec.Region`).
+- `scope/` — `ClusterScope` / `MachineScope`: bundle CAPI + OTC objects + OTC client for a reconcile. The constructors load credentials from the Kubernetes Secret referenced by `OTCCluster.Spec.IdentityRef` (required keys: `accessKey`, `secretKey`, `domainName`; optional `projectName` — falls back to `Spec.Region`) and fail without it, so `OTCClient` is never nil past construction and service code does not guard for it (externally managed clusters never reach scope construction). Tests inject a fake client via `ClusterScopeParams.OTCClient` / `MachineScopeParams.OTCClient`; a scope assembled by struct literal cannot persist (`PatchObject` errors).
 - `services/networking/` — VPC, subnet, security group, floating IP (EIP), NAT gateway, and load balancer (ELB v3) reconcilers (idempotent create/lookup/delete).
 - `services/compute/` — ECS instance, image lookup, and SSH keypair operations.
 
@@ -86,9 +86,9 @@ kubectl create secret generic otc-credentials \
 ## Important Constraints
 
 - **Real OTC resources cost money.** Every created resource must have a corresponding delete path in its service package and be reachable from `reconcileDelete`. Delete order matters — OTC enforces dependencies (e.g. a NAT gateway or LB pins its subnet, so subnet delete 409s until they're gone). Most steps are best-effort (log + leak an orphan) rather than blocking the finalizer forever, to survive OTC platform bugs like NAT gateways stuck in `PENDING_CREATE`; LB and subnet deletes are the fatal exceptions. Read the ordering comments in `reconcileDelete` before changing sequence.
-- **Control-plane LB has two supported backends, selected by `OTCCluster.Spec.ControlPlaneLoadBalancer.Type`.** OTC exposes shared and dedicated ELBs as two distinct products with separate APIs — terraform models them as separate resources (`opentelekomcloud_lb_loadbalancer_v2` for shared, `_v3` for dedicated); there is no in-resource "type" field to mirror, so the CRD's `Type` string is our own discriminator (idiomatic for a CAPI provider — cf. CAPA's `loadBalancerType`). Compare against the `infrav1.LoadBalancerType{Shared,Dedicated}` constants, never string literals. `Type` is immutable per-cluster (the backend client and built LB IDs differ).
+- **Control-plane LB has two supported backends, selected by `OTCCluster.Spec.ControlPlaneLoadBalancer.Type`.** Both implement the `lbBackend` interface in `loadbalancer.go` directly against the SDK; `loadbalancer_service.go` drives one state machine over either. OTC exposes shared and dedicated ELBs as two distinct products with separate APIs — terraform models them as separate resources (`opentelekomcloud_lb_loadbalancer_v2` for shared, `_v3` for dedicated); there is no in-resource "type" field to mirror, so the CRD's `Type` string is our own discriminator (idiomatic for a CAPI provider — cf. CAPA's `loadBalancerType`). Compare against the `infrav1.LoadBalancerType{Shared,Dedicated}` constants, never string literals. `Type` is immutable per-cluster (the backend client and built LB IDs differ).
   - **`shared`** (default) — classic Neutron LBaaS v2 (`openstack.NewELBV2`, `openstack/networking/v2/extensions/lbaas_v2/*`, code in `loadbalancer_shared.go`). Async: every child mutation drives the LB to `PENDING_UPDATE`, so the reconcile waits for `ACTIVE` between each step. EIP bound separately to the VIP port. Needs the Neutron LBaaS actions granted via the ELB FullAccess system role in `hack/terraform/bootstrap/iam.tf` (fine-grained `elb:*` does **not** satisfy the Neutron policy engine). **eu-de's v3 endpoint is dedicated-only** — it rejects a shared (`guaranteed=false`) create with `SYS.0400`, so shared MUST go through v2.
-  - **`dedicated`** — single-tenant ELB v3 (`openstack.NewELBV3`, `openstack/elb/v3/*`, code in `loadbalancer.go`), always created with `guaranteed=true`. Requires `availabilityZones` and the subnet's neutron network/subnet IDs.
+  - **`dedicated`** — single-tenant ELB v3 (`openstack.NewELBV3`, `openstack/elb/v3/*`, code in `loadbalancer_dedicated.go`), always created with `guaranteed=true`. Requires `availabilityZones` and the subnet's neutron network/subnet IDs.
   - If a create fails, treat it as a permissions/API-path bug for that backend — not a reason to silently switch `Type` (which is immutable anyway).
 - **Credentials:** never log `accessKey`/`secretKey`. Don't add them to events or status fields.
 - **`Status.Ready` is set** only once the control-plane endpoint (EIP or ELB) is established. On unrecoverable reconcile errors the code leaves `Status.Ready=false` and expects the operator to delete + retry, rather than looping. Don't flip Ready earlier in the flow.

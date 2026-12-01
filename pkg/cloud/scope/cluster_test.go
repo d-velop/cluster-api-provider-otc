@@ -28,6 +28,7 @@ import (
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
+	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
 )
 
 func scopeTestScheme(t *testing.T) *runtime.Scheme {
@@ -54,9 +55,9 @@ func capiCluster() *clusterv1.Cluster {
 }
 
 func TestNewClusterScopeMissingSecretFails(t *testing.T) {
-	// A missing credentials Secret must surface as an error, not as a scope
-	// with a nil client that degrades every downstream call to a generic
-	// "OTC client not initialized".
+	// A missing credentials Secret must surface as an error from the
+	// constructor: service code relies on the scope's OTC client never
+	// being nil.
 	c := ctrlfake.NewClientBuilder().WithScheme(scopeTestScheme(t)).Build()
 	_, err := NewClusterScope(context.Background(), ClusterScopeParams{
 		Client:     c,
@@ -84,18 +85,19 @@ func TestNewClusterScopeSecretMissingKeysFails(t *testing.T) {
 	}
 }
 
-func TestNewClusterScopeNoIdentityRef(t *testing.T) {
+func TestNewClusterScopeNoIdentityRefFails(t *testing.T) {
+	// Without credentials nothing can be reconciled. The constructor fails
+	// loud so the reconciler reports CredentialsUnavailable, instead of
+	// handing out a scope whose nil OTC client every service would have to
+	// guard against.
 	c := ctrlfake.NewClientBuilder().WithScheme(scopeTestScheme(t)).Build()
-	s, err := NewClusterScope(context.Background(), ClusterScopeParams{
+	_, err := NewClusterScope(context.Background(), ClusterScopeParams{
 		Client:     c,
 		Cluster:    capiCluster(),
 		OTCCluster: otcClusterWithIdentity(""),
 	})
-	if err != nil {
-		t.Fatalf("unexpected error without identityRef: %v", err)
-	}
-	if s.OTCClient != nil {
-		t.Fatal("expected nil OTC client without identityRef")
+	if err == nil {
+		t.Fatal("expected error without identityRef")
 	}
 }
 
@@ -125,4 +127,21 @@ func TestIdentitySecretKey(t *testing.T) {
 			t.Fatalf("got %v ok=%v", key, ok)
 		}
 	})
+}
+
+func TestNewClusterScopeInjectedClientSkipsAuth(t *testing.T) {
+	// A pre-built OTC client replaces authentication: no identityRef, no
+	// Secret, no IAM round-trip — the injection point tests and tooling use.
+	oc := otcClusterWithIdentity("")
+	c := ctrlfake.NewClientBuilder().WithScheme(scopeTestScheme(t)).WithObjects(oc).Build()
+	injected := &cloud.Client{}
+	s, err := NewClusterScope(context.Background(), ClusterScopeParams{
+		Client: c, Cluster: capiCluster(), OTCCluster: oc, OTCClient: injected,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if s.OTCClient != injected {
+		t.Fatal("expected the injected OTC client to be used as-is")
+	}
 }

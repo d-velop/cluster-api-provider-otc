@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 
+	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +32,7 @@ import (
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
 	infrastructurev1beta1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/scope"
@@ -128,8 +131,16 @@ var _ = Describe("OTCMachine Controller", func() {
 			m := &infrastructurev1beta1.OTCMachine{}
 			Expect(k8sClient.Get(ctx, key, m)).To(Succeed())
 
-			machineScope := &scope.MachineScope{Client: k8sClient, OTCMachine: m}
-			err := r.markFailed(ctx, machineScope, infrastructurev1beta1.CreateMachineError, "instance create job xyz failed: boom")
+			machineScope, err := scope.NewMachineScope(ctx, scope.MachineScopeParams{
+				Client:     k8sClient,
+				Cluster:    &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
+				Machine:    &clusterv1.Machine{ObjectMeta: metav1.ObjectMeta{Name: "m1", Namespace: "default"}},
+				OTCCluster: &infrastructurev1beta1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
+				OTCMachine: m,
+				OTCClient:  &cloud.Client{},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			err = r.markFailed(ctx, machineScope, infrastructurev1beta1.CreateMachineError, "instance create job xyz failed: boom")
 			Expect(err).NotTo(HaveOccurred())
 
 			got := &infrastructurev1beta1.OTCMachine{}

@@ -31,7 +31,6 @@ import (
 
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
-	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/scope"
 	golangsdk "github.com/opentelekomcloud/gophertelekomcloud"
 )
 
@@ -85,12 +84,7 @@ func TestReconcileControlPlaneFIPAdoptsBeforeAllocating(t *testing.T) {
 	scheme := serviceTestScheme(t)
 	otc := &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}}
 	c := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(otc).WithStatusSubresource(otc).Build()
-	clusterScope := &scope.ClusterScope{
-		Client:     c,
-		Cluster:    &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
-		OTCCluster: otc,
-		OTCClient:  &cloud.Client{NetworkV1: networkV1Client(srv.URL)},
-	}
+	clusterScope := mustClusterScope(t, c, otc, &cloud.Client{NetworkV1: networkV1Client(srv.URL)})
 	svc := NewService(clusterScope, nil)
 
 	if err := svc.ReconcileControlPlaneFIP(context.Background()); err != nil {

@@ -76,14 +76,14 @@ func machineDeleteFixture(t *testing.T, srvURL string, otcMachine *infrav1.OTCMa
 			Endpoint:       srvURL + "/",
 		}
 	}
-	ms := &scope.MachineScope{
+	ms := mustMachineScope(t, scope.MachineScopeParams{
 		Client:     c,
 		Cluster:    &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
 		Machine:    &clusterv1.Machine{ObjectMeta: metav1.ObjectMeta{Name: "m1", Namespace: "default"}},
 		OTCCluster: &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
 		OTCMachine: otcMachine,
 		OTCClient:  &cloud.Client{ComputeV1: svc(), LoadBalancer: svc()},
-	}
+	})
 	return r, ms
 }
 

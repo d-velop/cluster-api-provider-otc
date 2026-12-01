@@ -18,60 +18,37 @@ package scope
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/cluster-api/util/patch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// patchState carries the patch helper shared by ClusterScope and MachineScope.
-// The zero value is valid: struct-literal scopes (tests) start unsynced, which
-// triggers the one-time baseline re-fetch below.
+// patchState holds the patch helper shared by ClusterScope and MachineScope.
+// The constructors create it from the object they were handed — which the
+// caller has just fetched and not yet mutated, so it is the API server's view
+// and an accurate diff baseline. After every successful patch the helper is
+// rebuilt from the in-memory object, which is then known to match what was
+// just written, so later patches carry only newer changes.
+//
+// A scope assembled by struct literal has no helper and cannot persist; the
+// constructors (optionally with a pre-built OTCClient, see the *Params types)
+// are the one way to get a scope that patches.
 type patchState struct {
 	helper *patch.Helper
-	// synced is set once ensurePatch has established a baseline that is
-	// known to match the API server (either freshly fetched, or just written
-	// by a successful Patch). Guards the one-time re-fetch below.
-	synced bool
 }
 
-// ensurePatch lazily creates the patch helper so struct-literal scopes (tests)
-// work without the New*Scope constructors. The very first call re-fetches the
-// object from the API server to use as the diff baseline: the constructors
-// call this immediately after construction (before any mutation), so that
-// re-fetch is a harmless no-op re-read there. But a struct-literal scope
-// (every existing test, and future pkg/cloud/services callers) commonly
-// mutates the object before ever calling PatchObject/Close — snapshotting the
-// in-memory object at that point would already include those mutations and
-// produce an empty diff, silently dropping them. Subsequent re-baselines
-// (after a successful Patch) reuse the in-memory object directly, since it is
-// then known to match what was just written.
-func (p *patchState) ensurePatch(ctx context.Context, c client.Client, obj client.Object) error {
-	if p.helper != nil {
-		return nil
-	}
-	before := obj
-	if !p.synced {
-		fetched := obj.DeepCopyObject().(client.Object)
-		switch err := c.Get(ctx, client.ObjectKeyFromObject(obj), fetched); {
-		case err == nil:
-			before = fetched
-		case apierrors.IsNotFound(err):
-			// Not persisted yet (e.g. a scope built directly around an
-			// in-memory object in a unit test) — nothing to diff against,
-			// fall back to the in-memory object as its own baseline.
-		default:
-			return fmt.Errorf("get %T for patch baseline: %w", obj, err)
-		}
-		p.synced = true
-	}
-	h, err := patch.NewHelper(before, c)
+// errNoPatchHelper is returned when a scope built by struct literal tries to
+// persist. Build scopes with NewClusterScope / NewMachineScope instead.
+var errNoPatchHelper = errors.New("scope has no patch helper; build it with its constructor")
+
+func newPatchState(obj client.Object, c client.Client) (patchState, error) {
+	h, err := patch.NewHelper(obj, c)
 	if err != nil {
-		return fmt.Errorf("create patch helper: %w", err)
+		return patchState{}, fmt.Errorf("create patch helper: %w", err)
 	}
-	p.helper = h
-	return nil
+	return patchState{helper: h}, nil
 }
 
 // patchObject persists all in-memory changes to obj (spec and status) now and
@@ -79,20 +56,24 @@ func (p *patchState) ensurePatch(ctx context.Context, c client.Client, obj clien
 // it right after mutations that must be durable before the next
 // non-idempotent cloud call.
 func (p *patchState) patchObject(ctx context.Context, c client.Client, obj client.Object) error {
-	if err := p.ensurePatch(ctx, c, obj); err != nil {
-		return err
+	if p.helper == nil {
+		return errNoPatchHelper
 	}
 	if err := p.helper.Patch(ctx, obj); err != nil {
 		return fmt.Errorf("patch %T: %w", obj, err)
 	}
-	p.helper = nil // re-baseline on next use
-	return p.ensurePatch(ctx, c, obj)
+	next, err := newPatchState(obj, c)
+	if err != nil {
+		return err
+	}
+	*p = next
+	return nil
 }
 
 // closePatch persists any remaining changes; deferred once per reconcile.
-func (p *patchState) closePatch(ctx context.Context, c client.Client, obj client.Object) error {
-	if err := p.ensurePatch(ctx, c, obj); err != nil {
-		return err
+func (p *patchState) closePatch(ctx context.Context, obj client.Object) error {
+	if p.helper == nil {
+		return errNoPatchHelper
 	}
 	return p.helper.Patch(ctx, obj)
 }

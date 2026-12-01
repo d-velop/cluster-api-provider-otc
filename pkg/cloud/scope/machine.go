@@ -18,8 +18,9 @@ package scope
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
-	"github.com/pkg/errors"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -34,10 +35,12 @@ type MachineScope struct {
 	Machine    *clusterv1.Machine
 	OTCCluster *infrav1.OTCCluster
 	OTCMachine *infrav1.OTCMachine
-	OTCClient  *cloud.Client
+	// OTCClient is the authenticated OTC client (the owning OTCCluster's
+	// credentials). Never nil for a scope built by NewMachineScope — see
+	// ClusterScope.OTCClient.
+	OTCClient *cloud.Client
 
-	// patch carries the diff-baseline state; see patch.go for the baseline
-	// semantics (zero value is correct for struct-literal test scopes).
+	// patch carries the diff-baseline state; see patch.go.
 	patch patchState
 }
 
@@ -48,6 +51,9 @@ type MachineScopeParams struct {
 	Machine    *clusterv1.Machine
 	OTCCluster *infrav1.OTCCluster
 	OTCMachine *infrav1.OTCMachine
+	// OTCClient, when set, is used as-is instead of authenticating from the
+	// owning OTCCluster's identityRef Secret — see ClusterScopeParams.OTCClient.
+	OTCClient *cloud.Client
 }
 
 // NewMachineScope creates a new MachineScope
@@ -61,33 +67,35 @@ func NewMachineScope(ctx context.Context, params MachineScopeParams) (*MachineSc
 	if params.OTCMachine == nil {
 		return nil, errors.New("otcMachine is required")
 	}
+	if params.OTCCluster == nil {
+		return nil, errors.New("otcCluster is required")
+	}
 
+	// The caller (Reconcile) just fetched OTCMachine and hasn't mutated it
+	// yet, so it is an accurate diff baseline (see patch.go).
+	patch, err := newPatchState(params.OTCMachine, params.Client)
+	if err != nil {
+		return nil, err
+	}
 	scope := &MachineScope{
 		Client:     params.Client,
 		Cluster:    params.Cluster,
 		Machine:    params.Machine,
 		OTCCluster: params.OTCCluster,
 		OTCMachine: params.OTCMachine,
-		// The caller (Reconcile) just fetched OTCMachine and hasn't mutated it
-		// yet, so it's already an accurate baseline — skip the one-time
-		// re-fetch (see patch.go).
-		patch: patchState{synced: true},
+		OTCClient:  params.OTCClient,
+		patch:      patch,
 	}
-	if err := scope.patch.ensurePatch(ctx, scope.Client, scope.OTCMachine); err != nil {
-		return nil, errors.Wrap(err, "failed to create patch helper")
-	}
-
-	// Reuse cluster credentials for machine. A credential failure must
-	// propagate (not silently leave a nil client) so the machine reconcile
-	// surfaces the cause instead of "OTC client not initialized".
-	if params.OTCCluster != nil && params.OTCCluster.Spec.IdentityRef != nil {
-		otcClient, err := createOTCClient(ctx, params.Client, params.OTCCluster)
+	if scope.OTCClient == nil {
+		// Reuse cluster credentials for machine. A credential failure
+		// (including a missing identityRef) must propagate so the machine
+		// reconcile surfaces the cause; like ClusterScope, OTCClient is never
+		// nil past this point.
+		scope.OTCClient, err = createOTCClient(ctx, params.Client, params.OTCCluster)
 		if err != nil {
-			return nil, errors.Wrap(err, "failed to initialize OTC client for machine")
+			return nil, fmt.Errorf("failed to initialize OTC client for machine: %w", err)
 		}
-		scope.OTCClient = otcClient
 	}
-
 	return scope, nil
 }
 
@@ -111,5 +119,5 @@ func (s *MachineScope) PatchObject(ctx context.Context) error {
 
 // Close persists any remaining changes; deferred once per reconcile.
 func (s *MachineScope) Close(ctx context.Context) error {
-	return s.patch.closePatch(ctx, s.Client, s.OTCMachine)
+	return s.patch.closePatch(ctx, s.OTCMachine)
 }

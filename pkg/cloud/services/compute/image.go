@@ -59,9 +59,6 @@ func ResolveImageID(client *cloud.Client, nameOrID string) (string, error) {
 	if isImageID(nameOrID) {
 		return nameOrID, nil
 	}
-	if client == nil || client.ImageV2 == nil {
-		return "", fmt.Errorf("OTC IMS client not initialized")
-	}
 	list, err := images.ListImages(client.ImageV2, images.ListImagesOpts{
 		Name:    nameOrID,
 		Status:  "active",

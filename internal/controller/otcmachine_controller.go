@@ -26,7 +26,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -191,14 +190,6 @@ func (r *OTCMachineReconciler) reconcileNormal(ctx context.Context, machineScope
 	return r.submitCreate(ctx, machineScope)
 }
 
-// controlPlaneLBEnabled reports whether the cluster's control-plane load
-// balancer toggle is on — the discriminator between the ELB pool-member path
-// and the legacy EIP-on-node path for control-plane machines.
-func controlPlaneLBEnabled(otcCluster *infrav1.OTCCluster) bool {
-	return otcCluster.Spec.ControlPlaneLoadBalancer != nil &&
-		otcCluster.Spec.ControlPlaneLoadBalancer.Enabled
-}
-
 // endpointAttachment is ensureControlPlaneEndpointAttachment's outcome. The
 // two reconcile phases map the same outcomes onto different requeue policies
 // (see the call sites), so the helper reports facts, not ctrl.Results.
@@ -228,7 +219,7 @@ func (r *OTCMachineReconciler) ensureControlPlaneEndpointAttachment(
 	if details == nil || !util.IsControlPlaneMachine(machineScope.Machine) {
 		return attachmentDone, nil
 	}
-	if controlPlaneLBEnabled(machineScope.OTCCluster) {
+	if machineScope.OTCCluster.Spec.ControlPlaneLBEnabled() {
 		return attachmentDone, computeSvc.EnsureControlPlaneLBMember(ctx, details)
 	}
 	clusterEIP := machineScope.OTCCluster.Status.Network.ControlPlaneFIP
@@ -323,6 +314,7 @@ func (r *OTCMachineReconciler) reconcileReadyMachine(ctx context.Context, machin
 // (Status.InstanceID set): it polls current instance state and drives the
 // ACTIVE/BUILD/ERROR transitions.
 func (r *OTCMachineReconciler) reconcileInstanceStatus(ctx context.Context, machineScope *scope.MachineScope) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
 	otcMachine := machineScope.OTCMachine
 	computeSvc := compute.NewService(machineScope, r.Recorder)
 
@@ -341,29 +333,16 @@ func (r *OTCMachineReconciler) reconcileInstanceStatus(ctx context.Context, mach
 			return ctrl.Result{}, err
 		}
 		if outcome == attachmentNoPort {
-			klog.InfoS("Control plane machine ACTIVE but no port yet; requeueing", "machine", machineScope.Name())
+			log.Info("Control plane machine ACTIVE but no port yet; requeueing", "machine", machineScope.Name())
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 		// attachmentEIPHeld: during a KCP rolling update the outgoing CP
 		// still holds the EIP. Proceed to Ready — the Ready-machine path
 		// retries the association every 15 s.
 
-		// Per-machine FIP for non-control-plane machines that opt in via
-		// Spec.FloatingIP=true. Dev/test only: production workers should
-		// egress through the cluster NAT gateway.
-		if !util.IsControlPlaneMachine(machineScope.Machine) && otcMachine.Spec.FloatingIP {
-			if details.PortID == "" {
-				klog.InfoS("Worker machine ACTIVE but no port yet; requeueing", "machine", machineScope.Name())
-				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
-			}
-			fip, err := computeSvc.EnsureMachineFIP(ctx, details.PortID)
-			if err != nil {
-				return ctrl.Result{}, fmt.Errorf("failed to reconcile per-machine FIP: %w", err)
-			}
-			otcMachine.Status.Addresses = append(otcMachine.Status.Addresses, infrav1.MachineAddress{
-				Type:    infrav1.MachineAddressExternalIP,
-				Address: fip.Address,
-			})
+		// Per-machine FIP for workers that opted in via Spec.FloatingIP.
+		if res, err := r.attachWorkerFIP(ctx, machineScope, computeSvc, details); err != nil || !res.IsZero() {
+			return res, err
 		}
 		if !otcMachine.Status.Ready {
 			r.Recorder.Eventf(otcMachine, corev1.EventTypeNormal, "InstanceReady",
@@ -371,9 +350,9 @@ func (r *OTCMachineReconciler) reconcileInstanceStatus(ctx context.Context, mach
 		}
 		otcMachine.Status.Ready = true
 		setInstanceReadyCondition(otcMachine, metav1.ConditionTrue, infrav1.ReasonReconciled, "")
-		klog.InfoS("OTCMachine is ACTIVE", "machine", machineScope.Name(), "instanceID", *otcMachine.Status.InstanceID)
+		log.Info("OTCMachine is ACTIVE", "machine", machineScope.Name(), "instanceID", *otcMachine.Status.InstanceID)
 	case compute.InstanceStatusBuild, compute.InstanceStatusRebuild:
-		klog.InfoS("OTCMachine instance still building", "machine", machineScope.Name(), "status", details.Status)
+		log.Info("OTCMachine instance still building", "machine", machineScope.Name(), "status", details.Status)
 		setInstanceReadyCondition(otcMachine, metav1.ConditionFalse, infrav1.ReasonBuilding,
 			fmt.Sprintf("instance in %s state", details.Status))
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
@@ -381,7 +360,7 @@ func (r *OTCMachineReconciler) reconcileInstanceStatus(ctx context.Context, mach
 		return ctrl.Result{}, r.markFailed(ctx, machineScope, infrav1.CreateMachineError,
 			fmt.Sprintf("instance %s is in ERROR state", *otcMachine.Status.InstanceID))
 	default:
-		klog.InfoS("OTCMachine instance in unknown state, requeueing", "machine", machineScope.Name(), "status", details.Status)
+		log.Info("OTCMachine instance in unknown state, requeueing", "machine", machineScope.Name(), "status", details.Status)
 		setInstanceReadyCondition(otcMachine, metav1.ConditionFalse, infrav1.ReasonProvisioning,
 			fmt.Sprintf("instance in %s state", details.Status))
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
@@ -393,11 +372,41 @@ func (r *OTCMachineReconciler) reconcileInstanceStatus(ctx context.Context, mach
 	return ctrl.Result{}, nil
 }
 
+// attachWorkerFIP allocates and binds the per-machine FIP for a worker that
+// opted in via Spec.FloatingIP=true and records it in Status.Addresses.
+// Dev/test only: production workers should egress through the cluster NAT
+// gateway. No-op for control-plane machines and opted-out workers. A
+// non-zero Result means the primary port is not visible yet — requeue.
+func (r *OTCMachineReconciler) attachWorkerFIP(
+	ctx context.Context, machineScope *scope.MachineScope,
+	computeSvc *compute.Service, details *compute.InstanceDetails,
+) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
+	otcMachine := machineScope.OTCMachine
+	if util.IsControlPlaneMachine(machineScope.Machine) || !otcMachine.Spec.FloatingIP {
+		return ctrl.Result{}, nil
+	}
+	if details.PortID == "" {
+		log.Info("Worker machine ACTIVE but no port yet; requeueing", "machine", machineScope.Name())
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+	fip, err := computeSvc.EnsureMachineFIP(ctx, details.PortID)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to reconcile per-machine FIP: %w", err)
+	}
+	otcMachine.Status.Addresses = append(otcMachine.Status.Addresses, infrav1.MachineAddress{
+		Type:    infrav1.MachineAddressExternalIP,
+		Address: fip.Address,
+	})
+	return ctrl.Result{}, nil
+}
+
 // resolveCreateJob polls an already-submitted, non-blocking ECS create job to
 // completion. Mirrors the BUILD→ACTIVE poll in reconcileInstanceStatus: the
 // reconcile goroutine never blocks on the OTC create, so N machines provision
 // concurrently.
 func (r *OTCMachineReconciler) resolveCreateJob(ctx context.Context, machineScope *scope.MachineScope) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
 	otcMachine := machineScope.OTCMachine
 
 	jobRes, err := compute.GetCreateJob(machineScope.OTCClient, *otcMachine.Status.JobID)
@@ -411,13 +420,13 @@ func (r *OTCMachineReconciler) resolveCreateJob(ctx context.Context, machineScop
 		// Instance created but not yet ACTIVE — stays Creating until the
 		// BUILD→ACTIVE poll above flips it.
 		setInstanceReadyCondition(otcMachine, metav1.ConditionFalse, infrav1.ReasonCreating, "instance created, waiting for ACTIVE")
-		klog.InfoS("OTCMachine create job succeeded", "machine", machineScope.Name(), "instanceID", jobRes.ServerID)
+		log.Info("OTCMachine create job succeeded", "machine", machineScope.Name(), "instanceID", jobRes.ServerID)
 		return ctrl.Result{}, nil
 	case compute.JobFailed:
 		return ctrl.Result{}, r.markFailed(ctx, machineScope, infrav1.CreateMachineError,
 			fmt.Sprintf("instance create job %s failed: %s", *otcMachine.Status.JobID, jobRes.FailReason))
 	default:
-		klog.InfoS("OTCMachine create job still running", "machine", machineScope.Name())
+		log.Info("OTCMachine create job still running", "machine", machineScope.Name())
 		setInstanceReadyCondition(otcMachine, metav1.ConditionFalse, infrav1.ReasonCreating, "create job in progress")
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
@@ -427,6 +436,7 @@ func (r *OTCMachineReconciler) resolveCreateJob(ctx context.Context, machineScop
 // resolves the machine's network/server-group placement, then submits the
 // (non-blocking) ECS create job.
 func (r *OTCMachineReconciler) submitCreate(ctx context.Context, machineScope *scope.MachineScope) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
 	otcMachine := machineScope.OTCMachine
 	otcCluster := machineScope.OTCCluster
 
@@ -435,7 +445,7 @@ func (r *OTCMachineReconciler) submitCreate(ctx context.Context, machineScope *s
 	// empty VPC/SG IDs just burns error-backoff retries against the OTC API.
 	// The Cluster watch (SetupWithManager) re-enqueues on the flip.
 	if !ptr.Deref(machineScope.Cluster.Status.Initialization.InfrastructureProvisioned, false) {
-		klog.InfoS("Waiting for cluster infrastructure to become ready", "machine", machineScope.Name())
+		log.Info("Waiting for cluster infrastructure to become ready", "machine", machineScope.Name())
 		setInstanceReadyCondition(otcMachine, metav1.ConditionFalse, infrav1.ReasonWaitingForClusterInfrastructure, "cluster infrastructure is not ready")
 		return ctrl.Result{}, nil
 	}
@@ -444,7 +454,7 @@ func (r *OTCMachineReconciler) submitCreate(ctx context.Context, machineScope *s
 	// asynchronously. Wait for DataSecretName before creating the VM, else OTC
 	// boots with empty user-data and the node never runs kubeadm.
 	if machineScope.Machine.Spec.Bootstrap.DataSecretName == nil {
-		klog.InfoS("Waiting for bootstrap data secret to be available", "machine", machineScope.Name())
+		log.Info("Waiting for bootstrap data secret to be available", "machine", machineScope.Name())
 		setInstanceReadyCondition(otcMachine, metav1.ConditionFalse, infrav1.ReasonWaitingForBootstrapData, "waiting for bootstrap data secret")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
@@ -459,7 +469,7 @@ func (r *OTCMachineReconciler) submitCreate(ctx context.Context, machineScope *s
 		if errors.Is(err, errInvalidBootstrapFormat) {
 			setInstanceReadyCondition(otcMachine, metav1.ConditionFalse, infrav1.ReasonInvalidBootstrapFormat, err.Error())
 			r.Recorder.Eventf(otcMachine, corev1.EventTypeWarning, "InvalidBootstrapFormat", "%s", err.Error())
-			klog.InfoS("Bootstrap data format unsupported; not submitting create", "machine", machineScope.Name(), "err", err.Error())
+			log.Info("Bootstrap data format unsupported; not submitting create", "machine", machineScope.Name(), "err", err.Error())
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("failed to fetch bootstrap data: %w", err)
@@ -474,7 +484,7 @@ func (r *OTCMachineReconciler) submitCreate(ctx context.Context, machineScope *s
 	} else if iid != nil || jid != nil {
 		otcMachine.Status.InstanceID = iid
 		otcMachine.Status.JobID = jid
-		klog.InfoS("Instance create already in flight (uncached recheck); skipping duplicate submit", "machine", machineScope.Name())
+		log.Info("Instance create already in flight (uncached recheck); skipping duplicate submit", "machine", machineScope.Name())
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
@@ -485,11 +495,11 @@ func (r *OTCMachineReconciler) submitCreate(ctx context.Context, machineScope *s
 	if err := validateMachineNetworkRefs(otcMachine.Spec, otcCluster.Status.Network); err != nil {
 		setInstanceReadyCondition(otcMachine, metav1.ConditionFalse, infrav1.ReasonInvalidNetworkRef, err.Error())
 		r.Recorder.Eventf(otcMachine, corev1.EventTypeWarning, "InvalidNetworkRef", "%s", err.Error())
-		klog.InfoS("OTCMachine network ref invalid; not submitting create", "machine", machineScope.Name(), "err", err.Error())
+		log.Info("OTCMachine network ref invalid; not submitting create", "machine", machineScope.Name(), "err", err.Error())
 		return ctrl.Result{}, nil
 	}
 
-	input := resolveCreateInput(machineScope, bootstrapData, r.resolveServerGroupID(machineScope))
+	input := resolveCreateInput(ctx, machineScope, bootstrapData, r.resolveServerGroupID(ctx, machineScope))
 	jobID, instanceID, err := compute.SubmitInstanceCreate(machineScope, input)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to submit instance create: %w", err)
@@ -504,10 +514,10 @@ func (r *OTCMachineReconciler) submitCreate(ctx context.Context, machineScope *s
 	setInstanceReadyCondition(otcMachine, metav1.ConditionFalse, infrav1.ReasonCreating, "instance create submitted")
 
 	if instanceID != "" {
-		klog.InfoS("OTCMachine adopted existing instance", "machine", machineScope.Name(), "instanceID", instanceID)
+		log.Info("OTCMachine adopted existing instance", "machine", machineScope.Name(), "instanceID", instanceID)
 		r.Recorder.Eventf(otcMachine, corev1.EventTypeNormal, "InstanceProvisioning", "adopted existing ECS instance %s", instanceID)
 	} else {
-		klog.InfoS("OTCMachine create submitted, polling for completion", "machine", machineScope.Name(), "jobID", jobID)
+		log.Info("OTCMachine create submitted, polling for completion", "machine", machineScope.Name(), "jobID", jobID)
 		r.Recorder.Eventf(otcMachine, corev1.EventTypeNormal, "InstanceProvisioning", "submitted ECS create job %s", jobID)
 	}
 	return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
@@ -520,7 +530,8 @@ func (r *OTCMachineReconciler) submitCreate(ctx context.Context, machineScope *s
 // (explicit override, else AZ-correlated with fallback to the first subnet —
 // identical to prior behaviour for single-subnet clusters, since OTC VPC
 // subnets are region-wide). Pure data-shaping: no API calls, no mutations.
-func resolveCreateInput(machineScope *scope.MachineScope, bootstrapData, serverGroupID string) compute.ReconcileInstanceInput {
+func resolveCreateInput(ctx context.Context, machineScope *scope.MachineScope, bootstrapData, serverGroupID string) compute.ReconcileInstanceInput {
+	log := ctrl.LoggerFrom(ctx)
 	otcMachine := machineScope.OTCMachine
 	otcCluster := machineScope.OTCCluster
 
@@ -541,7 +552,7 @@ func resolveCreateInput(machineScope *scope.MachineScope, bootstrapData, serverG
 		subnet := compute.SelectSubnetForAZ(otcCluster.Status.Network.Subnets, resolvedAZ)
 		subnetID = subnet.ID
 		if resolvedAZ != "" && len(otcCluster.Status.Network.Subnets) > 0 && subnet.AvailabilityZone != resolvedAZ {
-			klog.InfoS("No subnet matches machine AZ; using first subnet",
+			log.Info("No subnet matches machine AZ; using first subnet",
 				"machine", machineScope.Name(), "az", resolvedAZ, "subnet", subnetID)
 		}
 	}
@@ -562,22 +573,27 @@ func resolveCreateInput(machineScope *scope.MachineScope, bootstrapData, serverG
 // most commonly the OTC credential lacking `ecs:serverGroups:manage` — must
 // NOT block cluster provisioning. Log it and create the instance without the
 // scheduler hint rather than wedging forever.
-func (r *OTCMachineReconciler) resolveServerGroupID(machineScope *scope.MachineScope) string {
+func (r *OTCMachineReconciler) resolveServerGroupID(ctx context.Context, machineScope *scope.MachineScope) string {
+	log := ctrl.LoggerFrom(ctx)
 	otcMachine := machineScope.OTCMachine
-	if otcMachine.Status.ServerGroupID == nil && otcMachine.Spec.ServerGroupPolicy != "" {
-		if name := compute.ServerGroupNameForMachine(machineScope.Namespace(), machineScope.Cluster.Name, machineScope.Machine); name != "" {
-			if groupID, err := compute.FindOrCreateServerGroup(machineScope.OTCClient, name, otcMachine.Spec.ServerGroupPolicy); err != nil {
-				klog.ErrorS(err, "Could not resolve server group; creating instance without it",
-					"machine", machineScope.Name(), "group", name, "policy", otcMachine.Spec.ServerGroupPolicy)
-			} else {
-				otcMachine.Status.ServerGroupID = &groupID
-			}
-		}
-	}
 	if otcMachine.Status.ServerGroupID != nil {
 		return *otcMachine.Status.ServerGroupID
 	}
-	return ""
+	if otcMachine.Spec.ServerGroupPolicy == "" {
+		return ""
+	}
+	name := compute.ServerGroupNameForMachine(machineScope.Namespace(), machineScope.Cluster.Name, machineScope.Machine)
+	if name == "" {
+		return ""
+	}
+	groupID, err := compute.FindOrCreateServerGroup(machineScope.OTCClient, name, otcMachine.Spec.ServerGroupPolicy)
+	if err != nil {
+		log.Error(err, "Could not resolve server group; creating instance without it",
+			"machine", machineScope.Name(), "group", name, "policy", otcMachine.Spec.ServerGroupPolicy)
+		return ""
+	}
+	otcMachine.Status.ServerGroupID = &groupID
+	return groupID
 }
 
 // pendingCreate re-reads the OTCMachine uncached and returns its authoritative
@@ -600,6 +616,7 @@ func (r *OTCMachineReconciler) pendingCreate(ctx context.Context, key client.Obj
 // baseline re-arms after every patch), so the failure is durable even if the
 // deferred Close never runs.
 func (r *OTCMachineReconciler) markFailed(ctx context.Context, machineScope *scope.MachineScope, reason infrav1.MachineStatusError, message string) error {
+	log := ctrl.LoggerFrom(ctx)
 	otcMachine := machineScope.OTCMachine
 	otcMachine.Status.FailureReason = &reason
 	otcMachine.Status.FailureMessage = &message
@@ -607,8 +624,8 @@ func (r *OTCMachineReconciler) markFailed(ctx context.Context, machineScope *sco
 	if err := machineScope.PatchObject(ctx); err != nil {
 		return fmt.Errorf("failed to patch terminal failure status: %w", err)
 	}
-	klog.InfoS("OTCMachine entered terminal failure; CAPI will replace it",
-		"machine", klog.KObj(otcMachine), "reason", reason, "message", message)
+	log.Info("OTCMachine entered terminal failure; CAPI will replace it",
+		"machine", client.ObjectKeyFromObject(otcMachine), "reason", reason, "message", message)
 	r.Recorder.Eventf(otcMachine, corev1.EventTypeWarning, "InstanceFailed", "%s: %s", reason, message)
 	return nil
 }

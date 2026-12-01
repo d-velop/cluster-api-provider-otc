@@ -27,13 +27,12 @@ import (
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
-	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/scope"
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/services/compute"
 )
 
 // capacityFixture wires a template (optionally owned by a Cluster whose
-// infrastructureRef points at an OTCCluster without identityRef, so no OTC
-// auth is attempted) plus a reconciler with a stubbed flavor lookup.
+// infrastructureRef points at an OTCCluster) plus a reconciler whose
+// flavor-lookup seam is stubbed, so no OTC auth is attempted.
 func capacityFixture(t *testing.T, owned bool, stub func(string) (compute.FlavorCapacity, error)) (*OTCMachineTemplateReconciler, *infrav1.OTCMachineTemplate) {
 	t.Helper()
 	tmpl := &infrav1.OTCMachineTemplate{
@@ -67,7 +66,7 @@ func capacityFixture(t *testing.T, owned bool, stub func(string) (compute.Flavor
 		WithObjects(objs...).WithStatusSubresource(&infrav1.OTCMachineTemplate{}).Build()
 	r := &OTCMachineTemplateReconciler{
 		Client: c,
-		flavorCapacityFor: func(_ *scope.ClusterScope, flavor string) (compute.FlavorCapacity, error) {
+		flavorCapacityFor: func(_ context.Context, _ *clusterv1.Cluster, _ *infrav1.OTCCluster, flavor string) (compute.FlavorCapacity, error) {
 			return stub(flavor)
 		},
 	}

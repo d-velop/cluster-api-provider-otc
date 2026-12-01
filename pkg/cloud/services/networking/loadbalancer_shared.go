@@ -19,15 +19,27 @@ package networking
 import (
 	"fmt"
 
-	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
+	golangsdk "github.com/opentelekomcloud/gophertelekomcloud"
 	"github.com/opentelekomcloud/gophertelekomcloud/openstack/networking/v2/extensions/lbaas_v2/listeners"
 	"github.com/opentelekomcloud/gophertelekomcloud/openstack/networking/v2/extensions/lbaas_v2/loadbalancers"
 	"github.com/opentelekomcloud/gophertelekomcloud/openstack/networking/v2/extensions/lbaas_v2/monitors"
 	"github.com/opentelekomcloud/gophertelekomcloud/openstack/networking/v2/extensions/lbaas_v2/pools"
+
+	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
 )
 
-// sharedLBFrom maps a v2 loadbalancer to the shared LoadBalancer result struct.
-func sharedLBFrom(lb *loadbalancers.LoadBalancer) LoadBalancer {
+// sharedV2Backend is the lbBackend for the shared/classic Neutron LBaaS v2
+// product (guaranteed=false), driven through the /v2.0/lbaas service client
+// (cloud.Client.LoadBalancerV2). Every child mutation drives the LB through
+// PENDING_UPDATE, hence settleAfterMutation()==true. v2 has no publicip
+// field at create, so this backend also needs the VPC v1 client (eips) to
+// bind the control-plane EIP to the VIP port afterwards.
+type sharedV2Backend struct {
+	client *golangsdk.ServiceClient
+	eips   *golangsdk.ServiceClient
+}
+
+func lbFromV2(lb *loadbalancers.LoadBalancer) LoadBalancer {
 	return LoadBalancer{
 		ID:                 lb.ID,
 		ProvisioningStatus: lb.ProvisioningStatus,
@@ -36,45 +48,10 @@ func sharedLBFrom(lb *loadbalancers.LoadBalancer) LoadBalancer {
 	}
 }
 
-// CreateSharedControlPlaneLB creates a classic/shared Neutron LBaaS v2 LB with a
-// private VIP on the given neutron subnet. The EIP is bound separately (v2 has no
-// publicip field) via AssociateEIP once the LB is ACTIVE. name must be non-empty.
-func CreateSharedControlPlaneLB(client *cloud.Client, name, neutronSubnetID string) (LoadBalancer, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return LoadBalancer{}, fmt.Errorf("OTC ELB v2 client not initialized")
-	}
-	if name == "" || neutronSubnetID == "" {
-		return LoadBalancer{}, fmt.Errorf("name and neutronSubnetID are required")
-	}
-	lb, err := loadbalancers.Create(client.LoadBalancerV2, loadbalancers.CreateOpts{
-		Name:        name,
-		VipSubnetID: neutronSubnetID,
-	}).Extract()
-	if err != nil {
-		return LoadBalancer{}, fmt.Errorf("failed to create shared control-plane load balancer: %w", err)
-	}
-	return sharedLBFrom(lb), nil
-}
+func (b sharedV2Backend) lbType() infrav1.LoadBalancerType { return infrav1.LoadBalancerTypeShared }
 
-// GetSharedLoadBalancer fetches current v2 LB state by ID (provisioning polling).
-func GetSharedLoadBalancer(client *cloud.Client, id string) (LoadBalancer, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return LoadBalancer{}, fmt.Errorf("OTC ELB v2 client not initialized")
-	}
-	lb, err := loadbalancers.Get(client.LoadBalancerV2, id).Extract()
-	if err != nil {
-		return LoadBalancer{}, fmt.Errorf("failed to get shared load balancer %s: %w", id, err)
-	}
-	return sharedLBFrom(lb), nil
-}
-
-// FindSharedLoadBalancerByName recovers an existing v2 LB when its ID is not yet
-// in status (adopt-on-retry). Returns a zero LoadBalancer when none matches.
-func FindSharedLoadBalancerByName(client *cloud.Client, name string) (LoadBalancer, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return LoadBalancer{}, fmt.Errorf("OTC ELB v2 client not initialized")
-	}
-	pages, err := loadbalancers.List(client.LoadBalancerV2, loadbalancers.ListOpts{Name: name}).AllPages()
+func (b sharedV2Backend) find(name string) (LoadBalancer, error) {
+	pages, err := loadbalancers.List(b.client, loadbalancers.ListOpts{Name: name}).AllPages()
 	if err != nil {
 		return LoadBalancer{}, fmt.Errorf("failed to list shared load balancers: %w", err)
 	}
@@ -84,90 +61,50 @@ func FindSharedLoadBalancerByName(client *cloud.Client, name string) (LoadBalanc
 	}
 	for i := range list {
 		if list[i].Name == name {
-			return sharedLBFrom(&list[i]), nil
+			return lbFromV2(&list[i]), nil
 		}
 	}
 	return LoadBalancer{}, nil
 }
 
-// CreateSharedListener adds a TCP:6443 listener to the v2 LB.
-func CreateSharedListener(client *cloud.Client, lbID, name string) (string, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return "", fmt.Errorf("OTC ELB v2 client not initialized")
+// create provisions a shared LB with a private VIP on the given neutron
+// subnet. v2 has no publicip field, so the EIP is bound separately by bindEIP
+// once the LB is ACTIVE. Only Name and NeutronSubnetID are read from p.
+func (b sharedV2Backend) create(p lbCreateParams) (LoadBalancer, error) {
+	if p.Name == "" || p.NeutronSubnetID == "" {
+		return LoadBalancer{}, fmt.Errorf("name and neutronSubnetID are required")
 	}
-	l, err := listeners.Create(client.LoadBalancerV2, listeners.CreateOpts{
-		Name:           name,
-		LoadbalancerID: lbID,
-		Protocol:       listeners.ProtocolTCP,
-		ProtocolPort:   controlPlanePort,
+	lb, err := loadbalancers.Create(b.client, loadbalancers.CreateOpts{
+		Name:        p.Name,
+		VipSubnetID: p.NeutronSubnetID,
 	}).Extract()
 	if err != nil {
-		return "", fmt.Errorf("failed to create shared listener: %w", err)
+		return LoadBalancer{}, fmt.Errorf("failed to create shared control-plane load balancer: %w", err)
 	}
-	return l.ID, nil
+	return lbFromV2(lb), nil
 }
 
-// CreateSharedPool adds a TCP round-robin backend pool bound to the listener.
-func CreateSharedPool(client *cloud.Client, listenerID, name string) (string, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return "", fmt.Errorf("OTC ELB v2 client not initialized")
-	}
-	p, err := pools.Create(client.LoadBalancerV2, pools.CreateOpts{
-		Name:       name,
-		ListenerID: listenerID,
-		Protocol:   pools.ProtocolTCP,
-		LBMethod:   pools.LBMethodRoundRobin,
-	}).Extract()
+func (b sharedV2Backend) get(id string) (LoadBalancer, error) {
+	lb, err := loadbalancers.Get(b.client, id).Extract()
 	if err != nil {
-		return "", fmt.Errorf("failed to create shared pool: %w", err)
+		return LoadBalancer{}, fmt.Errorf("failed to get shared load balancer %s: %w", id, err)
 	}
-	return p.ID, nil
+	return lbFromV2(lb), nil
 }
 
-// CreateSharedHealthMonitor adds a TCP health monitor to the pool.
-func CreateSharedHealthMonitor(client *cloud.Client, poolID string) (string, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return "", fmt.Errorf("OTC ELB v2 client not initialized")
-	}
-	m, err := monitors.Create(client.LoadBalancerV2, monitors.CreateOpts{
-		PoolID:     poolID,
-		Type:       monitors.TypeTCP,
-		Delay:      5,
-		Timeout:    3,
-		MaxRetries: 3,
-	}).Extract()
-	if err != nil {
-		return "", fmt.Errorf("failed to create shared health monitor: %w", err)
-	}
-	return m.ID, nil
+// bindEIP associates the control-plane EIP with the LB's VIP port — v2 has
+// no inline publicip field at create, unlike dedicated ELB v3.
+func (b sharedV2Backend) bindEIP(eipID, vipPortID string) (bound, mutated bool, err error) {
+	return associateEIPIfFree(b.eips, eipID, vipPortID)
 }
 
-// RegisterSharedPoolMember adds a control-plane node (address:6443) to the pool.
-// neutronSubnetID is the subnet's neutron_subnet_id (not the VPC subnet id).
-func RegisterSharedPoolMember(client *cloud.Client, poolID, address, neutronSubnetID string) (string, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return "", fmt.Errorf("OTC ELB v2 client not initialized")
-	}
-	if poolID == "" || address == "" {
-		return "", fmt.Errorf("poolID and address are required")
-	}
-	m, err := pools.CreateMember(client.LoadBalancerV2, poolID, pools.CreateMemberOpts{
-		Address:      address,
-		ProtocolPort: controlPlanePort,
-		SubnetID:     neutronSubnetID,
-	}).Extract()
-	if err != nil {
-		return "", fmt.Errorf("failed to register shared pool member: %w", err)
-	}
-	return m.ID, nil
-}
+// settleAfterMutation is true: shared v2 serializes every child mutation
+// through a transient PENDING_UPDATE, so the machine must re-poll ACTIVE
+// after each one before proceeding.
+func (b sharedV2Backend) settleAfterMutation() bool { return true }
 
-// FindSharedListenerByLB returns the TCP:6443 listener id on the LB, or "".
-func FindSharedListenerByLB(client *cloud.Client, lbID string) (string, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return "", fmt.Errorf("OTC ELB v2 client not initialized")
-	}
-	pages, err := listeners.List(client.LoadBalancerV2, listeners.ListOpts{
+func (b sharedV2Backend) findListener(lbID string) (string, error) {
+	pages, err := listeners.List(b.client, listeners.ListOpts{
 		LoadbalancerID: lbID,
 		ProtocolPort:   controlPlanePort,
 	}).AllPages()
@@ -184,12 +121,21 @@ func FindSharedListenerByLB(client *cloud.Client, lbID string) (string, error) {
 	return "", nil
 }
 
-// FindSharedPoolByLB returns the first pool id on the LB, or "".
-func FindSharedPoolByLB(client *cloud.Client, lbID string) (string, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return "", fmt.Errorf("OTC ELB v2 client not initialized")
+func (b sharedV2Backend) createListener(lbID, name string) (string, error) {
+	l, err := listeners.Create(b.client, listeners.CreateOpts{
+		Name:           name,
+		LoadbalancerID: lbID,
+		Protocol:       listeners.ProtocolTCP,
+		ProtocolPort:   controlPlanePort,
+	}).Extract()
+	if err != nil {
+		return "", fmt.Errorf("failed to create shared listener: %w", err)
 	}
-	pages, err := pools.List(client.LoadBalancerV2, pools.ListOpts{LoadbalancerID: lbID}).AllPages()
+	return l.ID, nil
+}
+
+func (b sharedV2Backend) findPool(lbID string) (string, error) {
+	pages, err := pools.List(b.client, pools.ListOpts{LoadbalancerID: lbID}).AllPages()
 	if err != nil {
 		return "", fmt.Errorf("failed to list shared pools: %w", err)
 	}
@@ -203,27 +149,46 @@ func FindSharedPoolByLB(client *cloud.Client, lbID string) (string, error) {
 	return "", nil
 }
 
-// FindSharedHealthMonitorByPool returns the monitor id referenced by the pool, or "".
-func FindSharedHealthMonitorByPool(client *cloud.Client, poolID string) (string, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return "", fmt.Errorf("OTC ELB v2 client not initialized")
+func (b sharedV2Backend) createPool(listenerID, name string) (string, error) {
+	p, err := pools.Create(b.client, pools.CreateOpts{
+		Name:       name,
+		ListenerID: listenerID,
+		Protocol:   pools.ProtocolTCP,
+		LBMethod:   pools.LBMethodRoundRobin,
+	}).Extract()
+	if err != nil {
+		return "", fmt.Errorf("failed to create shared pool: %w", err)
 	}
-	p, err := pools.Get(client.LoadBalancerV2, poolID).Extract()
+	return p.ID, nil
+}
+
+func (b sharedV2Backend) findMonitor(poolID string) (string, error) {
+	p, err := pools.Get(b.client, poolID).Extract()
 	if err != nil {
 		return "", fmt.Errorf("failed to get shared pool %s: %w", poolID, err)
 	}
 	return p.MonitorID, nil
 }
 
-// FindSharedPoolMemberByAddress recovers an existing member by backend IP, or "".
-func FindSharedPoolMemberByAddress(client *cloud.Client, poolID, address string) (string, error) {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return "", fmt.Errorf("OTC ELB v2 client not initialized")
+func (b sharedV2Backend) createMonitor(poolID string) (string, error) {
+	m, err := monitors.Create(b.client, monitors.CreateOpts{
+		PoolID:     poolID,
+		Type:       monitors.TypeTCP,
+		Delay:      5,
+		Timeout:    3,
+		MaxRetries: 3,
+	}).Extract()
+	if err != nil {
+		return "", fmt.Errorf("failed to create shared health monitor: %w", err)
 	}
+	return m.ID, nil
+}
+
+func (b sharedV2Backend) findMember(poolID, address string) (string, error) {
 	if poolID == "" || address == "" {
 		return "", nil
 	}
-	pages, err := pools.ListMembers(client.LoadBalancerV2, poolID, pools.ListMembersOpts{Address: address}).AllPages()
+	pages, err := pools.ListMembers(b.client, poolID, pools.ListMembersOpts{Address: address}).AllPages()
 	if err != nil {
 		return "", fmt.Errorf("failed to list shared pool members: %w", err)
 	}
@@ -239,55 +204,52 @@ func FindSharedPoolMemberByAddress(client *cloud.Client, poolID, address string)
 	return "", nil
 }
 
-// DeleteSharedPoolMember removes a member. 404-tolerant.
-func DeleteSharedPoolMember(client *cloud.Client, poolID, memberID string) error {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return fmt.Errorf("OTC ELB v2 client not initialized")
+// registerMember adds a control-plane node (address:6443) to the pool.
+// neutronSubnetID is the subnet's neutron_subnet_id, not the VPC subnet id.
+func (b sharedV2Backend) registerMember(poolID, address, neutronSubnetID string) (string, error) {
+	if poolID == "" || address == "" {
+		return "", fmt.Errorf("poolID and address are required")
 	}
+	m, err := pools.CreateMember(b.client, poolID, pools.CreateMemberOpts{
+		Address:      address,
+		ProtocolPort: controlPlanePort,
+		SubnetID:     neutronSubnetID,
+	}).Extract()
+	if err != nil {
+		return "", fmt.Errorf("failed to register shared pool member: %w", err)
+	}
+	return m.ID, nil
+}
+
+func (b sharedV2Backend) deregisterMember(poolID, memberID string) error {
 	if poolID == "" {
 		return nil
 	}
 	return deleteIgnoring404("shared pool member", memberID, func() error {
-		return pools.DeleteMember(client.LoadBalancerV2, poolID, memberID).ExtractErr()
+		return pools.DeleteMember(b.client, poolID, memberID).ExtractErr()
 	})
 }
 
-// DeleteSharedHealthMonitor removes a monitor. 404-tolerant.
-func DeleteSharedHealthMonitor(client *cloud.Client, id string) error {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return fmt.Errorf("OTC ELB v2 client not initialized")
-	}
+func (b sharedV2Backend) deleteMonitor(id string) error {
 	return deleteIgnoring404("shared health monitor", id, func() error {
-		return monitors.Delete(client.LoadBalancerV2, id).ExtractErr()
+		return monitors.Delete(b.client, id).ExtractErr()
 	})
 }
 
-// DeleteSharedPool removes a pool. 404-tolerant.
-func DeleteSharedPool(client *cloud.Client, id string) error {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return fmt.Errorf("OTC ELB v2 client not initialized")
-	}
+func (b sharedV2Backend) deletePool(id string) error {
 	return deleteIgnoring404("shared pool", id, func() error {
-		return pools.Delete(client.LoadBalancerV2, id).ExtractErr()
+		return pools.Delete(b.client, id).ExtractErr()
 	})
 }
 
-// DeleteSharedListener removes a listener. 404-tolerant.
-func DeleteSharedListener(client *cloud.Client, id string) error {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return fmt.Errorf("OTC ELB v2 client not initialized")
-	}
+func (b sharedV2Backend) deleteListener(id string) error {
 	return deleteIgnoring404("shared listener", id, func() error {
-		return listeners.Delete(client.LoadBalancerV2, id).ExtractErr()
+		return listeners.Delete(b.client, id).ExtractErr()
 	})
 }
 
-// DeleteSharedLoadBalancer removes the LB. 404-tolerant.
-func DeleteSharedLoadBalancer(client *cloud.Client, id string) error {
-	if client == nil || client.LoadBalancerV2 == nil {
-		return fmt.Errorf("OTC ELB v2 client not initialized")
-	}
+func (b sharedV2Backend) deleteLoadBalancer(id string) error {
 	return deleteIgnoring404("shared load balancer", id, func() error {
-		return loadbalancers.Delete(client.LoadBalancerV2, id).ExtractErr()
+		return loadbalancers.Delete(b.client, id).ExtractErr()
 	})
 }

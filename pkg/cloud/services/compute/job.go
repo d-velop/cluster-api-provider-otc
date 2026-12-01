@@ -69,9 +69,6 @@ func GetDeleteJob(client *cloud.Client, jobID string) (JobResult, error) {
 }
 
 func getJobStatus(client *cloud.Client, jobID string) (*cloudservers.JobStatus, error) {
-	if client == nil {
-		return nil, fmt.Errorf("OTC client not initialized")
-	}
 	c := client.ComputeV1
 	var js cloudservers.JobStatus
 	if _, err := c.Get(c.ServiceURL("jobs", jobID), &js, nil); err != nil {
