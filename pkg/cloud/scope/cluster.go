@@ -18,8 +18,9 @@ package scope
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
-	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -34,10 +35,13 @@ type ClusterScope struct {
 	client.Client
 	Cluster    *clusterv1.Cluster
 	OTCCluster *infrav1.OTCCluster
-	OTCClient  *cloud.Client
+	// OTCClient is the authenticated OTC client. Never nil for a scope built
+	// by NewClusterScope: an OTCCluster without credentials cannot be
+	// reconciled, so the constructor fails instead — service code may use
+	// the client without guarding.
+	OTCClient *cloud.Client
 
-	// patch carries the diff-baseline state; see patch.go for the baseline
-	// semantics (zero value is correct for struct-literal test scopes).
+	// patch carries the diff-baseline state; see patch.go.
 	patch patchState
 }
 
@@ -46,6 +50,11 @@ type ClusterScopeParams struct {
 	Client     client.Client
 	Cluster    *clusterv1.Cluster
 	OTCCluster *infrav1.OTCCluster
+	// OTCClient, when set, is used as-is instead of authenticating against
+	// OTC from the identityRef Secret — for callers that already hold a
+	// client (tests against a fake OTC server, tooling). Nil means
+	// authenticate.
+	OTCClient *cloud.Client
 }
 
 // NewClusterScope creates a new ClusterScope
@@ -60,34 +69,30 @@ func NewClusterScope(ctx context.Context, params ClusterScopeParams) (*ClusterSc
 		return nil, errors.New("otcCluster is required")
 	}
 
+	// The caller (Reconcile) just fetched OTCCluster and hasn't mutated it
+	// yet, so it is an accurate diff baseline (see patch.go).
+	patch, err := newPatchState(params.OTCCluster, params.Client)
+	if err != nil {
+		return nil, err
+	}
 	scope := &ClusterScope{
 		Client:     params.Client,
 		Cluster:    params.Cluster,
 		OTCCluster: params.OTCCluster,
-		// The caller (Reconcile) just fetched OTCCluster and hasn't mutated it
-		// yet, so it's already an accurate baseline — skip the one-time
-		// re-fetch (see patch.go).
-		patch: patchState{synced: true},
+		OTCClient:  params.OTCClient,
+		patch:      patch,
 	}
-	if err := scope.patch.ensurePatch(ctx, scope.Client, scope.OTCCluster); err != nil {
-		return nil, errors.Wrap(err, "failed to create patch helper")
-	}
-
-	// Load OTC credentials. A failure here (missing/incomplete Secret, IAM
-	// auth error) is fatal for the scope: callers must see the cause instead
-	// of a nil client that degrades every downstream call to a generic
-	// "OTC client not initialized".
-	if params.OTCCluster.Spec.IdentityRef != nil {
-		otcClient, err := createOTCClient(ctx, params.Client, params.OTCCluster)
+	if scope.OTCClient == nil {
+		// Load OTC credentials. A failure here (no identityRef,
+		// missing/incomplete Secret, IAM auth error) is fatal for the scope:
+		// callers must see the cause, and every downstream service call may
+		// rely on a non-nil client.
+		scope.OTCClient, err = createOTCClient(ctx, params.Client, params.OTCCluster)
 		if err != nil {
-			return nil, errors.Wrap(err, "failed to initialize OTC client")
+			return nil, fmt.Errorf("failed to initialize OTC client: %w", err)
 		}
-		scope.OTCClient = otcClient
 		klog.InfoS("OTC client initialized", "cluster", params.Cluster.Name)
-	} else {
-		klog.InfoS("No identity reference provided, OTC client not initialized", "cluster", params.Cluster.Name)
 	}
-
 	return scope, nil
 }
 
@@ -109,13 +114,13 @@ func createOTCClient(
 ) (*cloud.Client, error) {
 	secretObjKey, ok := IdentitySecretKey(otcCluster)
 	if !ok {
-		return nil, errors.New("no identityRef set")
+		return nil, errors.New("spec.identityRef is required: no credentials Secret to reach OTC with")
 	}
 
 	// Get credentials secret
 	secret := &corev1.Secret{}
 	if err := k8sClient.Get(ctx, secretObjKey, secret); err != nil {
-		return nil, errors.Wrapf(err, "failed to get credentials secret %s", secretObjKey)
+		return nil, fmt.Errorf("failed to get credentials secret %s: %w", secretObjKey, err)
 	}
 
 	// Cache key includes Region: the same credentials Secret can be shared
@@ -175,5 +180,5 @@ func (s *ClusterScope) PatchObject(ctx context.Context) error {
 
 // Close persists any remaining changes; deferred once per reconcile.
 func (s *ClusterScope) Close(ctx context.Context) error {
-	return s.patch.closePatch(ctx, s.Client, s.OTCCluster)
+	return s.patch.closePatch(ctx, s.OTCCluster)
 }

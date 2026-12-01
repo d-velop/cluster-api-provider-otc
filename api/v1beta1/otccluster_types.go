@@ -115,6 +115,14 @@ type OTCClusterSpec struct {
 	ControlPlaneAllowedCIDRs []string `json:"controlPlaneAllowedCIDRs,omitempty"`
 }
 
+// ControlPlaneLBEnabled reports whether the control plane is fronted by an
+// OTC ELB (Spec.ControlPlaneLoadBalancer set and Enabled). The one spelling
+// of the LB-vs-EIP-on-node discriminator, shared by the controllers, the
+// networking service, and the security-group defaults.
+func (s *OTCClusterSpec) ControlPlaneLBEnabled() bool {
+	return s.ControlPlaneLoadBalancer != nil && s.ControlPlaneLoadBalancer.Enabled
+}
+
 // APIEndpoint represents a reachable Kubernetes API endpoint.
 type APIEndpoint struct {
 	// Host is the hostname on which the API server is serving.
@@ -333,10 +341,6 @@ type OTCClusterStatus struct {
 	// Network contains network resource IDs
 	// +optional
 	Network NetworkStatus `json:"network,omitempty"`
-
-	// LoadBalancerID is the ID of the control plane load balancer
-	// +optional
-	LoadBalancerID string `json:"loadBalancerID,omitempty"`
 
 	// FailureDomains contains the failure domains for machines
 	// +optional

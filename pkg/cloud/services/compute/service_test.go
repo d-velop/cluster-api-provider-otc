@@ -39,6 +39,17 @@ import (
 // computeTestScheme registers the types the fake mgmt client needs for the
 // Service tests (OTCMachine + its status subresource, plus Machine/Cluster
 // referenced by MachineScope).
+// mustMachineScope builds a persisting MachineScope through the constructor
+// (params.OTCClient replaces authentication) and fails the test on error.
+func mustMachineScope(t *testing.T, params scope.MachineScopeParams) *scope.MachineScope {
+	t.Helper()
+	ms, err := scope.NewMachineScope(context.Background(), params)
+	if err != nil {
+		t.Fatalf("NewMachineScope: %v", err)
+	}
+	return ms
+}
+
 func computeTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
@@ -104,14 +115,14 @@ func TestEnsureMachineFIPAdoptsExisting(t *testing.T) {
 	scheme := computeTestScheme(t)
 	otcMachine := &infrav1.OTCMachine{ObjectMeta: metav1.ObjectMeta{Name: machineName, Namespace: "default"}}
 	c := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(otcMachine).WithStatusSubresource(otcMachine).Build()
-	machineScope := &scope.MachineScope{
+	machineScope := mustMachineScope(t, scope.MachineScopeParams{
 		Client:     c,
 		Cluster:    &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
 		Machine:    &clusterv1.Machine{ObjectMeta: metav1.ObjectMeta{Name: machineName, Namespace: "default"}},
 		OTCCluster: &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
 		OTCMachine: otcMachine,
 		OTCClient:  &cloud.Client{NetworkV1: networkV1TestClient(srv.URL)},
-	}
+	})
 	svc := NewService(machineScope, nil)
 
 	fip, err := svc.EnsureMachineFIP(context.Background(), "port-1")
@@ -171,7 +182,7 @@ func TestEnsureControlPlaneLBMemberIdempotent(t *testing.T) {
 		Type: infrav1.LoadBalancerTypeShared, PoolID: poolID,
 	}
 	c := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(otcMachine).WithStatusSubresource(otcMachine).Build()
-	machineScope := &scope.MachineScope{
+	machineScope := mustMachineScope(t, scope.MachineScopeParams{
 		Client:     c,
 		Cluster:    &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
 		Machine:    &clusterv1.Machine{ObjectMeta: metav1.ObjectMeta{Name: "cp1", Namespace: "default"}},
@@ -181,7 +192,7 @@ func TestEnsureControlPlaneLBMemberIdempotent(t *testing.T) {
 			NetworkV1:      networkV1TestClient(srv.URL),
 			LoadBalancerV2: elbV2TestClient(srv.URL),
 		},
-	}
+	})
 	svc := NewService(machineScope, nil)
 
 	details := &InstanceDetails{ID: "srv-1", Status: "ACTIVE", InternalIPs: []string{memberAddr}}

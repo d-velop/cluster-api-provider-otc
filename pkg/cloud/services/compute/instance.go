@@ -81,10 +81,6 @@ func ownershipTagValue(machineScope *scope.MachineScope) string {
 func SubmitInstanceCreate(
 	machineScope *scope.MachineScope, input ReconcileInstanceInput,
 ) (jobID string, instanceID string, err error) {
-	if machineScope.OTCClient == nil {
-		return "", "", fmt.Errorf("OTC client not initialized")
-	}
-
 	spec := machineScope.OTCMachine.Spec
 
 	if machineScope.OTCMachine.Status.InstanceID != nil {
@@ -209,10 +205,6 @@ func toDataVolumes(specs []infrav1.VolumeSpec) []cloudservers.DataVolume {
 // via console or quota cleanup): treated as successfully deleted rather than
 // wedging the Machine finalizer on a delete that can never succeed.
 func SubmitInstanceDelete(client *cloud.Client, instanceID string) (string, error) {
-	if client == nil {
-		return "", fmt.Errorf("OTC client not initialized")
-	}
-
 	if instanceID == "" {
 		return "", nil
 	}
@@ -237,10 +229,6 @@ func SubmitInstanceDelete(client *cloud.Client, instanceID string) (string, erro
 
 // GetInstanceDetails returns current status and IP addresses for an existing instance.
 func GetInstanceDetails(client *cloud.Client, instanceID string) (*InstanceDetails, error) {
-	if client == nil {
-		return nil, fmt.Errorf("OTC client not initialized")
-	}
-
 	server, err := cloudservers.Get(client.ComputeV1, instanceID).Extract()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get instance %s: %w", instanceID, err)

@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
@@ -92,11 +93,11 @@ func TestReconcileAdoptedSecurityGroupCreatesMissingRules(t *testing.T) {
 		Rules: []infrav1.SecurityGroupRule{
 			{
 				Direction: "ingress", Protocol: "tcp",
-				PortRangeMin: int32Ptr(6443), PortRangeMax: int32Ptr(6443), RemoteIPPrefix: "0.0.0.0/0",
+				PortRangeMin: ptr.To[int32](6443), PortRangeMax: ptr.To[int32](6443), RemoteIPPrefix: "0.0.0.0/0",
 			},
 			{
 				Direction: "ingress", Protocol: "tcp",
-				PortRangeMin: int32Ptr(22), PortRangeMax: int32Ptr(22), RemoteIPPrefix: "0.0.0.0/0",
+				PortRangeMin: ptr.To[int32](22), PortRangeMax: ptr.To[int32](22), RemoteIPPrefix: "0.0.0.0/0",
 			},
 		},
 	}
@@ -142,7 +143,7 @@ func TestReconcileAdoptedSecurityGroupIdempotentWhenRulesPresent(t *testing.T) {
 		Rules: []infrav1.SecurityGroupRule{
 			{
 				Direction: "ingress", Protocol: "tcp",
-				PortRangeMin: int32Ptr(6443), PortRangeMax: int32Ptr(6443), RemoteIPPrefix: "0.0.0.0/0",
+				PortRangeMin: ptr.To[int32](6443), PortRangeMax: ptr.To[int32](6443), RemoteIPPrefix: "0.0.0.0/0",
 			},
 		},
 	}
@@ -336,7 +337,7 @@ func TestDefaultCPSGAllowedCIDRsEmptyKeepsOpen(t *testing.T) {
 // exclusive on the wire.
 func TestBuildRuleCreateOpts(t *testing.T) {
 	tcp := "tcp"
-	port := int32Ptr(6443)
+	port := ptr.To[int32](6443)
 	tests := []struct {
 		name             string
 		rule             infrav1.SecurityGroupRule

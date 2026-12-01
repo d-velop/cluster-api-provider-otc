@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
@@ -29,103 +28,28 @@ import (
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
 )
 
-// lbCreateParams carries the union of fields either LB backend's create needs.
-// A given backend reads only the subset it cares about (see
-// dedicatedV3Backend.create / sharedV2Backend.create) — passing the full set
-// unconditionally keeps the machine below backend-agnostic.
-type lbCreateParams struct {
-	Name              string
-	VPCID             string
-	NeutronSubnetID   string
-	NeutronNetworkID  string
-	EIPID             string
-	AvailabilityZones []string
-}
-
-// lbBackend abstracts the two control-plane LB products (shared Neutron
-// LBaaS v2 vs. dedicated ELB v3) behind one shape so ReconcileControlPlaneLB
-// can drive a single state machine. Implementations
-// (sharedV2Backend/dedicatedV3Backend) are thin adapters onto the existing
-// per-backend primitives in loadbalancer.go / loadbalancer_shared.go — no
-// primitive changes.
-type lbBackend interface {
-	// lbType identifies the backend for LoadBalancerStatus.Type persistence.
-	// Returns one of the infrav1.LoadBalancerType{Shared,Dedicated} constants.
-	lbType() infrav1.LoadBalancerType
-	find(name string) (LoadBalancer, error)
-	create(p lbCreateParams) (LoadBalancer, error)
-	get(id string) (LoadBalancer, error)
-	// bindEIP returns bound=false when the EIP is not yet free (caller retries).
-	// mutated reports whether this call actually changed the EIP's binding —
-	// the caller skips the post-mutation settle-poll when it didn't (already
-	// correctly bound). Dedicated: no-op true/false — the EIP is bound at
-	// create via lbCreateParams.EIPID, so there is never anything to mutate
-	// here.
-	bindEIP(eipID, vipPortID string) (bound, mutated bool, err error)
-	// settleAfterMutation reports whether the backend serializes every child
-	// mutation through a transient PENDING_UPDATE state, so the machine must
-	// re-poll ACTIVE after each one (shared v2); dedicated v3 does not.
-	settleAfterMutation() bool
-	findListener(lbID string) (string, error)
-	createListener(lbID, name string) (string, error)
-	findPool(lbID string) (string, error)
-	createPool(listenerID, name string) (string, error)
-	findMonitor(poolID string) (string, error)
-	createMonitor(poolID string) (string, error)
-	// Pool-member and delete primitives: consumed by the exported
-	// per-type dispatchers (loadbalancer_member.go) and lbTeardown, so the
-	// shared-vs-dedicated dispatch happens exactly once (backendForType).
-	findMember(poolID, address string) (string, error)
-	registerMember(poolID, address, neutronSubnetID string) (string, error)
-	deregisterMember(poolID, memberID string) error
-	deleteMonitor(id string) error
-	deletePool(id string) error
-	deleteListener(id string) error
-	deleteLoadBalancer(id string) error
-}
-
-// backendForType returns the lbBackend matching an
-// infrav1.LoadBalancerType{Shared,Dedicated} value. Empty (legacy status)
-// defaults to shared, matching ReconcileControlPlaneLB's spec default. This is
-// the single place the type string is dispatched on.
-func backendForType(client *cloud.Client, lbType infrav1.LoadBalancerType) lbBackend {
-	if lbType == infrav1.LoadBalancerTypeDedicated {
-		return dedicatedV3Backend{client: client}
-	}
-	return sharedV2Backend{client: client}
-}
-
 // ReconcileControlPlaneLB drives the single control-plane LB state machine,
 // backed by the shared (Neutron LBaaS v2) or dedicated (ELB v3) backend
 // chosen by Spec.ControlPlaneLoadBalancer.Type. Empty type defaults to shared
-// (the decided control-plane LB kind on eu-de). No-op unless
-// Spec.ControlPlaneLoadBalancer.Enabled.
+// (the decided control-plane LB kind on eu-de). The caller gates on
+// Spec.ControlPlaneLoadBalancer.Enabled; this runs the stage unconditionally.
 func (s *Service) ReconcileControlPlaneLB(ctx context.Context) error {
-	otcCluster := s.scope.OTCCluster
-	if otcCluster.Spec.ControlPlaneLoadBalancer == nil || !otcCluster.Spec.ControlPlaneLoadBalancer.Enabled {
-		return nil
+	// Once timed out, stay timed out (see alreadyTimedOut): return the
+	// sentinel without touching status so the reconciler exits cleanly.
+	if s.alreadyTimedOut(lbStage) {
+		return ErrLoadBalancerTimedOut
 	}
-
-	// Short-circuit: once the provisioning-timeout Condition is set, every
-	// subsequent reconcile would otherwise re-poll OTC through the full LB
-	// state machine, re-detect the same stuck state, and re-emit the Warning
-	// event — on every externally-triggered reconcile, not just periodic
-	// ones. Mirrors ReconcileNATGateway's short-circuit.
-	for _, c := range otcCluster.Status.Conditions {
-		if c.Type == infrav1.ConditionControlPlaneLoadBalancerReady && c.Reason == infrav1.ReasonProvisioningTimeout {
-			return ErrLoadBalancerTimedOut
-		}
+	var lbType infrav1.LoadBalancerType
+	if lb := s.scope.OTCCluster.Spec.ControlPlaneLoadBalancer; lb != nil {
+		lbType = lb.Type
 	}
-
-	return s.reconcileControlPlaneLB(ctx,
-		backendForType(s.scope.OTCClient, otcCluster.Spec.ControlPlaneLoadBalancer.Type))
+	return s.reconcileControlPlaneLB(ctx, backendForType(s.scope.OTCClient, lbType))
 }
 
 // reconcileControlPlaneLB is the one state machine for both LB backends:
 // LB ensure -> wait ACTIVE -> bind EIP (+ settle if the backend requires it)
 // -> listener -> pool -> monitor (each found-or-created, persisted, and
-// settled if the backend requires it). Caller (ReconcileControlPlaneLB)
-// already checked Spec.ControlPlaneLoadBalancer.Enabled.
+// settled if the backend requires it).
 func (s *Service) reconcileControlPlaneLB(ctx context.Context, backend lbBackend) error {
 	otcCluster := s.scope.OTCCluster
 	if otcCluster.Status.Network.ControlPlaneFIP == nil || otcCluster.Status.Network.ControlPlaneFIP.ID == "" {
@@ -297,39 +221,17 @@ func (s *Service) settleLB(ctx context.Context, backend lbBackend, lbID string) 
 // fail-loud Condition + ErrLoadBalancerTimedOut once stuck. Shared by both LB
 // backends.
 func (s *Service) lbProvisioningError(ctx context.Context, provStatus string) error {
-	otcCluster := s.scope.OTCCluster
 	var attemptedAt *metav1.Time
-	if lb := otcCluster.Status.Network.ControlPlaneLoadBalancer; lb != nil {
+	if lb := s.scope.OTCCluster.Status.Network.ControlPlaneLoadBalancer; lb != nil {
 		attemptedAt = lb.CreationAttemptedAt
 	}
-	if LoadBalancerProvisioningStuck(provStatus, attemptedAt, LBProvisioningTimeout, time.Now()) {
-		return s.setLoadBalancerTimeoutCondition(ctx, provStatus)
+	if ProvisioningStuck(provStatus, attemptedAt, LBProvisioningTimeout, time.Now()) {
+		return s.failProvisioningTimeout(ctx, lbStage, provStatus)
 	}
 	return &RetryLaterError{
 		After: 15 * time.Second,
 		Msg:   fmt.Sprintf("control-plane load balancer provisioning (status=%s)", provStatus),
 	}
-}
-
-// setLoadBalancerTimeoutCondition records that LB provisioning has
-// definitively failed. Returns ErrLoadBalancerTimedOut (or the patch error).
-// Recovery is operator-driven via `kubectl delete cluster`. Mirrors
-// setNATGatewayTimeoutCondition.
-func (s *Service) setLoadBalancerTimeoutCondition(ctx context.Context, provStatus string) error {
-	otcCluster := s.scope.OTCCluster
-	infrav1.SetCondition(&otcCluster.Status.Conditions, otcCluster.Generation,
-		infrav1.ConditionControlPlaneLoadBalancerReady, metav1.ConditionFalse, infrav1.ReasonProvisioningTimeout,
-		fmt.Sprintf("control-plane LB stuck in %q for >%s; delete OTCCluster to retry", provStatus, LBProvisioningTimeout))
-	if err := s.scope.PatchObject(ctx); err != nil {
-		return fmt.Errorf("set ControlPlaneLoadBalancerReady=False condition: %w", err)
-	}
-	klog.InfoS("Control-plane LB provisioning timed out — operator action required",
-		"cluster", otcCluster.Name, "status", provStatus, "timeout", LBProvisioningTimeout)
-	if s.Recorder != nil {
-		s.Recorder.Eventf(otcCluster, corev1.EventTypeWarning, "ProvisioningTimeout",
-			"control-plane LB stuck in %q for >%s; delete OTCCluster to retry", provStatus, LBProvisioningTimeout)
-	}
-	return ErrLoadBalancerTimedOut
 }
 
 // persistLoadBalancerCreated writes the freshly created/adopted LB's identity
@@ -352,30 +254,12 @@ func (s *Service) persistLoadBalancerCreated(
 	return nil
 }
 
-// LoadBalancerProvisioningStuck reports whether a not-yet-ACTIVE LB should be
-// treated as a definitive failure: OTC reports ERROR, or it has sat in a
-// non-ACTIVE state longer than timeout since create was first attempted. Pure
-// (now injected) so it is unit-testable without a live LB.
-func LoadBalancerProvisioningStuck(
-	provStatus string, attemptedAt *metav1.Time, timeout time.Duration, now time.Time,
-) bool {
-	if provStatus == StatusError {
-		return true
-	}
-	return attemptedAt != nil && now.Sub(attemptedAt.Time) > timeout
-}
-
-// controlPlaneLBAvailabilityZones picks the AZ list for the control-plane LB.
-// Spec.ControlPlaneLoadBalancer.AvailabilityZones wins when set; otherwise the
-// AZ is derived from Spec.Region as "<region>-01" (e.g. "eu-de" -> "eu-de-01"),
-// falling back to "eu-de-01" when no region is configured.
+// controlPlaneLBAvailabilityZones picks the AZ list for the control-plane LB:
+// Spec.ControlPlaneLoadBalancer.AvailabilityZones when set, else the region's
+// default AZ (cloud.DefaultAvailabilityZone).
 func controlPlaneLBAvailabilityZones(otcCluster *infrav1.OTCCluster) []string {
 	if lb := otcCluster.Spec.ControlPlaneLoadBalancer; lb != nil && len(lb.AvailabilityZones) > 0 {
 		return lb.AvailabilityZones
 	}
-	region := otcCluster.Spec.Region
-	if region == "" {
-		region = "eu-de"
-	}
-	return []string{region + "-01"}
+	return []string{cloud.DefaultAvailabilityZone(otcCluster.Spec.Region)}
 }

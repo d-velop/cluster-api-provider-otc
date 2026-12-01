@@ -18,6 +18,7 @@ package scope
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +28,7 @@ import (
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
+	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
 )
 
 // clientKey builds the ObjectKey used to re-fetch an object after a patch.
@@ -44,7 +46,12 @@ func TestClusterScopePatchObjectPersistsSpecAndStatus(t *testing.T) {
 	}
 	oc := &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"}}
 	cl := ctrlfake.NewClientBuilder().WithScheme(s).WithObjects(oc).WithStatusSubresource(oc).Build()
-	cs := &ClusterScope{Client: cl, OTCCluster: oc}
+	cs, err := NewClusterScope(context.Background(), ClusterScopeParams{
+		Client: cl, Cluster: capiCluster(), OTCCluster: oc, OTCClient: &cloud.Client{},
+	})
+	if err != nil {
+		t.Fatalf("NewClusterScope: %v", err)
+	}
 
 	oc.Status.Network.VPCID = "vpc-1"
 	oc.Spec.ControlPlaneEndpoint = infrav1.APIEndpoint{Host: "1.2.3.4", Port: 6443}
@@ -79,7 +86,17 @@ func TestMachineScopePatchObjectPersistsSpecAndStatus(t *testing.T) {
 	}
 	om := &infrav1.OTCMachine{ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: "default"}}
 	cl := ctrlfake.NewClientBuilder().WithScheme(s).WithObjects(om).WithStatusSubresource(om).Build()
-	ms := &MachineScope{Client: cl, OTCMachine: om}
+	ms, err := NewMachineScope(context.Background(), MachineScopeParams{
+		Client:     cl,
+		Cluster:    capiCluster(),
+		Machine:    &clusterv1.Machine{ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: "default"}},
+		OTCCluster: otcClusterWithIdentity(""),
+		OTCMachine: om,
+		OTCClient:  &cloud.Client{},
+	})
+	if err != nil {
+		t.Fatalf("NewMachineScope: %v", err)
+	}
 
 	jobID := "job-1"
 	om.Status.JobID = &jobID
@@ -105,5 +122,18 @@ func TestMachineScopePatchObjectPersistsSpecAndStatus(t *testing.T) {
 	}
 	if !got.Status.Ready {
 		t.Errorf("second patch lost: %+v", got.Status)
+	}
+}
+
+// TestStructLiteralScopeCannotPatch pins the contract patch.go documents: a
+// scope assembled without its constructor has no diff baseline and must
+// refuse to persist rather than silently patching nothing.
+func TestStructLiteralScopeCannotPatch(t *testing.T) {
+	cs := &ClusterScope{OTCCluster: &infrav1.OTCCluster{}}
+	if err := cs.PatchObject(context.Background()); !errors.Is(err, errNoPatchHelper) {
+		t.Fatalf("expected errNoPatchHelper, got %v", err)
+	}
+	if err := cs.Close(context.Background()); !errors.Is(err, errNoPatchHelper) {
+		t.Fatalf("expected errNoPatchHelper, got %v", err)
 	}
 }

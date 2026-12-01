@@ -56,10 +56,6 @@ func PrivateKeySecretName(clusterName string) string {
 // pair is considered stale and both are regenerated, since the private key is
 // unrecoverable once the OTC-side record is gone.
 func ReconcileKeyPair(ctx context.Context, clusterScope *scope.ClusterScope) (string, error) {
-	if clusterScope.OTCClient == nil {
-		return "", fmt.Errorf("OTC client not initialized")
-	}
-
 	keyName := KeyPairName(clusterScope.Namespace(), clusterScope.Cluster.Name)
 	secretName := PrivateKeySecretName(clusterScope.Cluster.Name)
 	namespace := clusterScope.Namespace()
@@ -173,10 +169,6 @@ func findKeyPairByName(otcClient *cloud.Client, name string) (string, error) {
 
 // DeleteKeyPair deletes a keypair. 404-tolerant.
 func DeleteKeyPair(otcClient *cloud.Client, keyName string) error {
-	if otcClient == nil {
-		return fmt.Errorf("OTC client not initialized")
-	}
-
 	if keyName == "" {
 		return nil
 	}
@@ -217,11 +209,11 @@ func generateSSHKeyPair() (privateKey string, publicKey string, err error) {
 	return string(privateKeyBytes), string(publicKeyBytes), nil
 }
 
-// storePrivateKey saves the SSH private key to a Kubernetes Secret.
-// Named "<clusterName>-ssh-private-key" in the cluster's namespace.
-// Idempotent: if the Secret already exists, it is left unchanged.
+// storePrivateKey saves the SSH private key to the PrivateKeySecretName
+// Secret in the cluster's namespace. Idempotent: if the Secret already
+// exists, it is left unchanged.
 func storePrivateKey(ctx context.Context, k8sClient client.Client, namespace, clusterName, privateKey string) error {
-	secretName := clusterName + "-ssh-private-key"
+	secretName := PrivateKeySecretName(clusterName)
 	existing := &corev1.Secret{}
 	err := k8sClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: secretName}, existing)
 	if err == nil {

@@ -20,6 +20,7 @@ import (
 	"fmt"
 
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
+	golangsdk "github.com/opentelekomcloud/gophertelekomcloud"
 	"github.com/opentelekomcloud/gophertelekomcloud/openstack/networking/v1/eips"
 )
 
@@ -34,10 +35,6 @@ type FloatingIP struct {
 // The bandwidth defaults are deliberately small/cheap; spec-driven sizing is a
 // follow-up.
 func AllocateEIP(client *cloud.Client, name string) (FloatingIP, error) {
-	if client == nil {
-		return FloatingIP{}, fmt.Errorf("OTC client not initialized")
-	}
-
 	opts := eips.ApplyOpts{
 		IP: eips.PublicIpOpts{
 			Type: "5_bgp",
@@ -65,9 +62,6 @@ func AllocateEIP(client *cloud.Client, name string) (FloatingIP, error) {
 // recovery when OTCCluster.Status was lost — without it, reconcile would
 // allocate a duplicate and orphan the original.
 func FindEIPByAddress(client *cloud.Client, address string) (FloatingIP, error) {
-	if client == nil {
-		return FloatingIP{}, fmt.Errorf("OTC client not initialized")
-	}
 	if address == "" {
 		return FloatingIP{}, nil
 	}
@@ -90,9 +84,6 @@ func FindEIPByAddress(client *cloud.Client, address string) (FloatingIP, error) 
 // can lag behind a freshly-persisted Status patch by tens of ms, long enough
 // for a tight reconcile loop to allocate twice without this check.
 func FindEIPByName(client *cloud.Client, name string) (FloatingIP, error) {
-	if client == nil {
-		return FloatingIP{}, fmt.Errorf("OTC client not initialized")
-	}
 	if name == "" {
 		return FloatingIP{}, nil
 	}
@@ -124,14 +115,18 @@ func AssociateEIP(client *cloud.Client, eipID, portID string) error {
 // later (e.g. during a KCP rolling update the old CP still holds the EIP; it
 // will be freed when that machine is deleted).
 func AssociateEIPIfFree(client *cloud.Client, eipID, portID string) (bound, mutated bool, err error) {
-	if client == nil {
-		return false, false, fmt.Errorf("OTC client not initialized")
-	}
+	return associateEIPIfFree(client.NetworkV1, eipID, portID)
+}
+
+// associateEIPIfFree is AssociateEIPIfFree on the bare VPC v1 service client,
+// for in-package callers that hold service clients rather than the aggregate
+// (the shared LB backend's bindEIP).
+func associateEIPIfFree(nc *golangsdk.ServiceClient, eipID, portID string) (bound, mutated bool, err error) {
 	if eipID == "" || portID == "" {
 		return false, false, fmt.Errorf("eipID and portID are required")
 	}
 
-	current, err := eips.Get(client.NetworkV1, eipID).Extract()
+	current, err := eips.Get(nc, eipID).Extract()
 	if err != nil {
 		return false, false, fmt.Errorf("failed to read EIP %s: %w", eipID, err)
 	}
@@ -142,7 +137,7 @@ func AssociateEIPIfFree(client *cloud.Client, eipID, portID string) (bound, muta
 		return false, false, nil
 	}
 
-	if _, err := eips.Update(client.NetworkV1, eipID, eips.UpdateOpts{PortID: portID}).Extract(); err != nil {
+	if _, err := eips.Update(nc, eipID, eips.UpdateOpts{PortID: portID}).Extract(); err != nil {
 		return false, false, fmt.Errorf("failed to associate EIP %s to port %s: %w", eipID, portID, err)
 	}
 	return true, true, nil
@@ -150,9 +145,6 @@ func AssociateEIPIfFree(client *cloud.Client, eipID, portID string) (bound, muta
 
 // ReleaseEIP deletes the EIP. 404-tolerant.
 func ReleaseEIP(client *cloud.Client, eipID string) error {
-	if client == nil {
-		return fmt.Errorf("OTC client not initialized")
-	}
 	return deleteIgnoring404("EIP", eipID, func() error {
 		return eips.Delete(client.NetworkV1, eipID).ExtractErr()
 	})

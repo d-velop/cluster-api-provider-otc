@@ -383,9 +383,6 @@ spec:
                   recover from (set-once; delete the OTCCluster to retry). Transient
                   OTC API errors never set it.
                 type: string
-              loadBalancerID:
-                description: LoadBalancerID is the ID of the control plane load balancer
-                type: string
               network:
                 description: Network contains network resource IDs
                 properties:

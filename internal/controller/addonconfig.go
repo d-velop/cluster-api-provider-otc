@@ -26,7 +26,6 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/clientcmd"
-	"k8s.io/klog/v2"
 	"sigs.k8s.io/cluster-api/util/kubeconfig"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -80,11 +79,12 @@ type addonConfig struct {
 func (r *OTCClusterReconciler) reconcileAddonConfig(
 	ctx context.Context, clusterScope *scope.ClusterScope, cfg addonConfig,
 ) (bool, error) {
+	log := ctrl.LoggerFrom(ctx)
 	otcCluster := clusterScope.OTCCluster
 	if clusterScope.Cluster.Labels[cfg.labelKey] != cfg.labelValue {
 		return false, nil
 	}
-	credsSecret, err := credentialsSecretFor(ctx, clusterScope)
+	credsSecret, err := credentialsSecretFor(ctx, clusterScope.Client, clusterScope.OTCCluster)
 	if err != nil {
 		return false, fmt.Errorf("%s config: %w", cfg.name, err)
 	}
@@ -104,7 +104,7 @@ func (r *OTCClusterReconciler) reconcileAddonConfig(
 		// early in the cluster's life. Requeue; static message only.
 		setClusterCondition(otcCluster, cfg.conditionType, metav1.ConditionFalse,
 			infrav1.ReasonProvisioning, "waiting for the workload cluster API server")
-		klog.V(2).InfoS("Addon config: workload cluster not reachable yet, requeueing",
+		log.V(2).Info("Addon config: workload cluster not reachable yet, requeueing",
 			"addon", cfg.name, "cluster", clusterScope.Name())
 		return true, nil
 	}
@@ -121,7 +121,7 @@ func (r *OTCClusterReconciler) reconcileAddonConfig(
 		// request bodies); static message + log without the error body.
 		setClusterCondition(otcCluster, cfg.conditionType, metav1.ConditionFalse,
 			infrav1.ReasonProvisioning, "writing cloud.conf to the workload cluster failed; retrying")
-		klog.V(2).InfoS("Addon config: secret write failed, requeueing",
+		log.V(2).Info("Addon config: secret write failed, requeueing",
 			"addon", cfg.name, "cluster", clusterScope.Name())
 		return true, nil
 	}
@@ -131,7 +131,7 @@ func (r *OTCClusterReconciler) reconcileAddonConfig(
 		infrav1.ReasonReconciled, "")
 	r.Recorder.Eventf(otcCluster, corev1.EventTypeNormal, cfg.eventReason,
 		"cloud.conf written to %s/%s in the workload cluster", cfg.secretNamespace, cfg.secretName)
-	klog.InfoS("Addon config written to workload cluster",
+	log.Info("Addon config written to workload cluster",
 		"addon", cfg.name, "cluster", clusterScope.Name())
 	return false, nil
 }
@@ -145,12 +145,13 @@ func (r *OTCClusterReconciler) reconcileAddonConfig(
 func (r *OTCClusterReconciler) addonConfigTail(
 	ctx context.Context, clusterScope *scope.ClusterScope,
 ) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
 	var errs []error
 	requeue := false
 	for _, cfg := range []addonConfig{r.ccmAddon(), r.csiAddon()} {
 		rq, err := r.reconcileAddonConfig(ctx, clusterScope, cfg)
 		if err != nil {
-			klog.ErrorS(err, "Failed to reconcile addon config",
+			log.Error(err, "Failed to reconcile addon config",
 				"addon", cfg.name, "cluster", clusterScope.Name())
 			setClusterCondition(clusterScope.OTCCluster, cfg.conditionType, metav1.ConditionFalse,
 				infrav1.ReasonReconcileFailed, "gathering "+cfg.logName+" config inputs failed")
@@ -168,17 +169,17 @@ func (r *OTCClusterReconciler) addonConfigTail(
 }
 
 // credentialsSecretFor reads the OTCCluster's identityRef Secret from the
-// management cluster. Every addon writer needs the Secret itself (for AK/SK)
-// and its resourceVersion (for the rotation-driven re-sync gate). Errors are
-// static text + resource names — never credential values; callers prefix
-// their addon name.
-func credentialsSecretFor(ctx context.Context, clusterScope *scope.ClusterScope) (*corev1.Secret, error) {
-	secretKey, ok := scope.IdentitySecretKey(clusterScope.OTCCluster)
+// management cluster — the controller's one spelling of that read, shared by
+// the addon writers (which need AK/SK plus the resourceVersion for the
+// rotation-driven re-sync gate) and the credentials-Secret finalizer. Errors
+// are static text + resource names — never credential values.
+func credentialsSecretFor(ctx context.Context, c client.Client, otcCluster *infrav1.OTCCluster) (*corev1.Secret, error) {
+	secretKey, ok := scope.IdentitySecretKey(otcCluster)
 	if !ok {
 		return nil, errors.New("no identityRef on the OTCCluster")
 	}
 	credsSecret := &corev1.Secret{}
-	if err := clusterScope.Get(ctx, secretKey, credsSecret); err != nil {
+	if err := c.Get(ctx, secretKey, credsSecret); err != nil {
 		return nil, fmt.Errorf("reading credentials secret %s: %w", secretKey, err)
 	}
 	return credsSecret, nil

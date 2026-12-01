@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -83,13 +82,4 @@ func (r *OTCClusterReconciler) csiAddon() addonConfig {
 			return renderCSICloudConf(creds), nil
 		},
 	}
-}
-
-// reconcileCSIConfig writes the CSI driver's cloud.conf Secret into the
-// workload cluster for Clusters labeled csi: otc. See reconcileAddonConfig
-// for the requeue/condition/rotation semantics.
-func (r *OTCClusterReconciler) reconcileCSIConfig(
-	ctx context.Context, clusterScope *scope.ClusterScope,
-) (bool, error) {
-	return r.reconcileAddonConfig(ctx, clusterScope, r.csiAddon())
 }

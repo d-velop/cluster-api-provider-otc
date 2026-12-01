@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
@@ -45,14 +44,10 @@ func (s *Service) ReconcileNATGateway(ctx context.Context) error {
 		return fmt.Errorf("subnet not yet reconciled")
 	}
 
-	// Short-circuit: once the provisioning-timeout Condition is set, every
-	// subsequent reconcile would immediately re-trigger the same stuck check,
-	// patch the Condition again, and cause a watch-event storm. Return the
+	// Once timed out, stay timed out (see alreadyTimedOut): return the
 	// sentinel without touching status so the reconciler exits cleanly.
-	for _, c := range otcCluster.Status.Conditions {
-		if c.Type == infrav1.ConditionNATGatewayReady && c.Reason == infrav1.ReasonProvisioningTimeout {
-			return ErrNATGatewayTimedOut
-		}
+	if s.alreadyTimedOut(natStage) {
+		return ErrNATGatewayTimedOut
 	}
 
 	if otcCluster.Status.Network.NATGateway == nil {
@@ -223,11 +218,8 @@ func (s *Service) reconcileSNATRuleStep(ctx context.Context) error {
 			// timeout is also terminal. Either way: fail-loud Condition,
 			// no requeue, no auto-recreate. Operator deletes the OTCCluster
 			// to retry (mirrors Terraform's "destroy and re-apply" model).
-			stuck := gw.Status == StatusError ||
-				(natStatus.CreationAttemptedAt != nil &&
-					time.Since(natStatus.CreationAttemptedAt.Time) > NATProvisioningTimeout)
-			if stuck {
-				return s.setNATGatewayTimeoutCondition(ctx, gw.Status)
+			if ProvisioningStuck(gw.Status, natStatus.CreationAttemptedAt, NATProvisioningTimeout, time.Now()) {
+				return s.failProvisioningTimeout(ctx, natStage, gw.Status)
 			}
 			klog.InfoS("NAT gateway not yet ACTIVE", "cluster", s.scope.Name(), "gatewayID", natStatus.ID, "status", gw.Status)
 			return &RetryLaterError{After: 15 * time.Second, Msg: fmt.Sprintf(
@@ -246,28 +238,6 @@ func (s *Service) reconcileSNATRuleStep(ctx context.Context) error {
 		}
 	}
 	return s.persistSNATRuleIDStatus(ctx, ruleID)
-}
-
-// setNATGatewayTimeoutCondition records that NAT provisioning has definitively
-// failed (ERROR or stuck PENDING_CREATE past the timeout). No requeue, no
-// error beyond the sentinel: the reconciler returns cleanly so it doesn't
-// keep banging on the API. Recovery is operator-driven via `kubectl delete
-// cluster`.
-func (s *Service) setNATGatewayTimeoutCondition(ctx context.Context, gwStatus string) error {
-	otcCluster := s.scope.OTCCluster
-	infrav1.SetCondition(&otcCluster.Status.Conditions, otcCluster.Generation,
-		infrav1.ConditionNATGatewayReady, metav1.ConditionFalse, infrav1.ReasonProvisioningTimeout,
-		fmt.Sprintf("NAT gateway stuck in %q for >%s; delete OTCCluster to retry", gwStatus, NATProvisioningTimeout))
-	if err := s.scope.PatchObject(ctx); err != nil {
-		return fmt.Errorf("set NATGatewayReady=False condition: %w", err)
-	}
-	klog.InfoS("NAT gateway provisioning timed out — operator action required",
-		"cluster", otcCluster.Name, "status", gwStatus, "timeout", NATProvisioningTimeout)
-	if s.Recorder != nil {
-		s.Recorder.Eventf(otcCluster, corev1.EventTypeWarning, "ProvisioningTimeout",
-			"NAT gateway stuck in %q for >%s; delete OTCCluster to retry", gwStatus, NATProvisioningTimeout)
-	}
-	return ErrNATGatewayTimedOut
 }
 
 func (s *Service) persistNATEIPStatus(ctx context.Context, fip FloatingIP) error {

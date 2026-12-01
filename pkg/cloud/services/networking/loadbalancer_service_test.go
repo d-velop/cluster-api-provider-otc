@@ -27,9 +27,9 @@ import (
 	"testing"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
-	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -39,9 +39,9 @@ import (
 	golangsdk "github.com/opentelekomcloud/gophertelekomcloud"
 )
 
-// TestLoadBalancerProvisioningStuck relocated from
+// TestProvisioningStuck relocated from
 // internal/controller/lb_timeout_test.go alongside the function itself.
-func TestLoadBalancerProvisioningStuck(t *testing.T) {
+func TestProvisioningStuck(t *testing.T) {
 	now := time.Date(2026, 7, 4, 12, 0, 0, 0, time.UTC)
 	timeout := 10 * time.Minute
 	tm := func(d time.Duration) *metav1.Time {
@@ -63,8 +63,8 @@ func TestLoadBalancerProvisioningStuck(t *testing.T) {
 		{"pending with nil timestamp never times out", "PENDING_CREATE", nil, false},
 	}
 	for _, c := range cases {
-		if got := LoadBalancerProvisioningStuck(c.provStatus, c.attemptedAt, timeout, now); got != c.want {
-			t.Errorf("%s: LoadBalancerProvisioningStuck = %v, want %v", c.name, got, c.want)
+		if got := ProvisioningStuck(c.provStatus, c.attemptedAt, timeout, now); got != c.want {
+			t.Errorf("%s: ProvisioningStuck = %v, want %v", c.name, got, c.want)
 		}
 	}
 }
@@ -112,18 +112,18 @@ func TestControlPlaneLBAvailabilityZones(t *testing.T) {
 }
 
 // TestLoadBalancerTimeoutConditionEmitsWarningEvent covers the event-emission
-// side of setLoadBalancerTimeoutCondition (relocated from the OTCCluster
+// side of failProvisioningTimeout (LB stage) (relocated from the OTCCluster
 // controller's events_test.go alongside the function itself; mirrors
 // TestNATGatewayTimeoutConditionEmitsWarningEvent).
 func TestLoadBalancerTimeoutConditionEmitsWarningEvent(t *testing.T) {
 	otc := &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}}
 	scheme := serviceTestScheme(t)
 	c := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(otc).WithStatusSubresource(otc).Build()
-	clusterScope := &scope.ClusterScope{Client: c, OTCCluster: otc}
+	clusterScope := mustClusterScope(t, c, otc, &cloud.Client{})
 	rec := record.NewFakeRecorder(4)
 	svc := NewService(clusterScope, rec)
 
-	err := svc.setLoadBalancerTimeoutCondition(context.Background(), "ERROR")
+	err := svc.failProvisioningTimeout(context.Background(), lbStage, "ERROR")
 	if !errors.Is(err, ErrLoadBalancerTimedOut) {
 		t.Fatalf("expected ErrLoadBalancerTimedOut, got %v", err)
 	}
@@ -144,10 +144,10 @@ func TestLoadBalancerTimeoutConditionNilRecorderNoPanic(t *testing.T) {
 	otc := &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}}
 	scheme := serviceTestScheme(t)
 	c := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(otc).WithStatusSubresource(otc).Build()
-	clusterScope := &scope.ClusterScope{Client: c, OTCCluster: otc}
+	clusterScope := mustClusterScope(t, c, otc, &cloud.Client{})
 	svc := NewService(clusterScope, nil)
 
-	err := svc.setLoadBalancerTimeoutCondition(context.Background(), "ERROR")
+	err := svc.failProvisioningTimeout(context.Background(), lbStage, "ERROR")
 	if !errors.Is(err, ErrLoadBalancerTimedOut) {
 		t.Fatalf("expected ErrLoadBalancerTimedOut, got %v", err)
 	}
@@ -252,12 +252,7 @@ func lbClusterScope(t *testing.T, srvURL string, otc *infrav1.OTCCluster, dedica
 	} else {
 		otcClient.LoadBalancerV2 = elbClient
 	}
-	return &scope.ClusterScope{
-		Client:     c,
-		Cluster:    &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
-		OTCCluster: otc,
-		OTCClient:  otcClient,
-	}
+	return mustClusterScope(t, c, otc, otcClient)
 }
 
 // lbTestCluster builds the OTCCluster fixture common to all three tests: a
@@ -649,7 +644,7 @@ func lbDedicatedFullFlowServer(t *testing.T) (*httptest.Server, *callLog, *map[s
 // TestReconcileControlPlaneLBStuckError proves a control-plane LB that OTC
 // reports stuck in ERROR fails loud instead of retrying forever: the
 // dedicated backend's active-check sees ERROR immediately (no need to fast
-// forward a timeout clock, since LoadBalancerProvisioningStuck treats ERROR
+// forward a timeout clock, since ProvisioningStuck treats ERROR
 // as terminal regardless of elapsed time), and both the sentinel error and
 // the ControlPlaneLoadBalancerReady=False(ProvisioningTimeout) condition must
 // be observable in-memory and on the persisted mgmt copy.
@@ -682,7 +677,7 @@ func TestReconcileControlPlaneLBStuckError(t *testing.T) {
 		t.Fatalf("expected ErrLoadBalancerTimedOut, got %v", err)
 	}
 
-	cond := infrav1.FindCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
+	cond := apimeta.FindStatusCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != infrav1.ReasonProvisioningTimeout {
 		t.Fatalf("expected ControlPlaneLoadBalancerReady=False(ProvisioningTimeout), got %+v", cond)
 	}
@@ -691,7 +686,7 @@ func TestReconcileControlPlaneLBStuckError(t *testing.T) {
 	if err := clusterScope.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "c1"}, got); err != nil {
 		t.Fatal(err)
 	}
-	gotCond := infrav1.FindCondition(got.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
+	gotCond := apimeta.FindStatusCondition(got.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
 	if gotCond == nil || gotCond.Status != metav1.ConditionFalse || gotCond.Reason != infrav1.ReasonProvisioningTimeout {
 		t.Fatalf("expected the condition to be persisted to the mgmt server, got %+v", gotCond)
 	}

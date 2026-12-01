@@ -55,10 +55,6 @@ func GetVPCCIDR(clusterScope *scope.ClusterScope, vpcID string) (string, error) 
 
 // ReconcileVPC ensures VPC exists
 func ReconcileVPC(clusterScope *scope.ClusterScope) (string, error) {
-	if clusterScope.OTCClient == nil {
-		return "", fmt.Errorf("OTC client not initialized")
-	}
-
 	spec := clusterScope.OTCCluster.Spec.Network.VPC
 
 	// Use existing VPC if ID provided
@@ -177,10 +173,6 @@ func findVPCByName(clusterScope *scope.ClusterScope, name string) (string, error
 // Retries briefly on VPC.0104 ("Router contains subnets") to outlast OTC's
 // async propagation window after a preceding subnet delete.
 func DeleteVPC(clusterScope *scope.ClusterScope, vpcID string) error {
-	if clusterScope.OTCClient == nil {
-		return fmt.Errorf("OTC client not initialized")
-	}
-
 	if vpcID == "" {
 		return nil
 	}

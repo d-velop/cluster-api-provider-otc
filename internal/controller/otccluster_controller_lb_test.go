@@ -17,10 +17,13 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -28,14 +31,14 @@ import (
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/services/networking"
 )
 
-// TestLBErrorMapping covers applyControlPlaneLBOutcome's reconcile-contract
+// TestLBErrorMapping covers applyProvisioningOutcome's reconcile-contract
 // mapping for the networking service's typed control-plane LB errors: nil
 // passes through (continue), *networking.RetryLaterError becomes a requeue,
 // and any other error is propagated as-is. (The timed-out sentinel is covered
 // by TestApplyControlPlaneLBOutcome.)
 func TestLBErrorMapping(t *testing.T) {
 	t.Run("nil error", func(t *testing.T) {
-		res, stop, err := applyControlPlaneLBOutcome(lbEnabledCluster(), nil)
+		res, stop, err := applyProvisioningOutcome(context.Background(), lbEnabledCluster(), infrav1.ConditionControlPlaneLoadBalancerReady, nil)
 		if err != nil {
 			t.Fatalf("expected nil error, got %v", err)
 		}
@@ -48,7 +51,7 @@ func TestLBErrorMapping(t *testing.T) {
 	})
 
 	t.Run("RetryLaterError requeues", func(t *testing.T) {
-		res, stop, err := applyControlPlaneLBOutcome(lbEnabledCluster(),
+		res, stop, err := applyProvisioningOutcome(context.Background(), lbEnabledCluster(), infrav1.ConditionControlPlaneLoadBalancerReady,
 			&networking.RetryLaterError{After: 15 * time.Second, Msg: "still provisioning"})
 		if err != nil {
 			t.Fatalf("expected nil error, got %v", err)
@@ -64,7 +67,7 @@ func TestLBErrorMapping(t *testing.T) {
 
 	t.Run("other errors propagate", func(t *testing.T) {
 		wantErr := fmt.Errorf("boom")
-		res, stop, err := applyControlPlaneLBOutcome(lbEnabledCluster(), wantErr)
+		res, stop, err := applyProvisioningOutcome(context.Background(), lbEnabledCluster(), infrav1.ConditionControlPlaneLoadBalancerReady, wantErr)
 		if err != wantErr {
 			t.Fatalf("expected the error to be returned as-is, got %v", err)
 		}
@@ -77,8 +80,9 @@ func TestLBErrorMapping(t *testing.T) {
 	})
 }
 
-// lbEnabledCluster returns an OTCCluster with the control-plane LB enabled,
-// as applyControlPlaneLBOutcome's condition switch requires.
+// lbEnabledCluster returns an OTCCluster with the control-plane LB enabled
+// (reconcileNormal only runs the LB stage, and hence applyProvisioningOutcome
+// for its condition, on such a cluster).
 func lbEnabledCluster() *infrav1.OTCCluster {
 	return &infrav1.OTCCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"},
@@ -88,17 +92,17 @@ func lbEnabledCluster() *infrav1.OTCCluster {
 	}
 }
 
-// TestApplyControlPlaneLBOutcomeTimedOut: the timed-out sentinel must return
+// TestApplyProvisioningOutcomeTimedOut: the timed-out sentinel must return
 // early BEFORE the condition switch runs (regression: the switch's default
 // branch was overwriting the ProvisioningTimeout condition the service just
 // set) AND record the terminal failure in the CAPI failure fields.
-func TestApplyControlPlaneLBOutcomeTimedOut(t *testing.T) {
+func TestApplyProvisioningOutcomeTimedOut(t *testing.T) {
 	otc := lbEnabledCluster()
 	// The service sets this condition before returning the sentinel.
 	setClusterCondition(otc, infrav1.ConditionControlPlaneLoadBalancerReady,
 		metav1.ConditionFalse, infrav1.ReasonProvisioningTimeout, "control-plane LB stuck")
 
-	res, stop, err := applyControlPlaneLBOutcome(otc, networking.ErrLoadBalancerTimedOut)
+	res, stop, err := applyProvisioningOutcome(context.Background(), otc, infrav1.ConditionControlPlaneLoadBalancerReady, networking.ErrLoadBalancerTimedOut)
 	if err != nil {
 		t.Fatalf("expected nil error (stop-clean), got %v", err)
 	}
@@ -108,7 +112,7 @@ func TestApplyControlPlaneLBOutcomeTimedOut(t *testing.T) {
 	if !stop {
 		t.Fatal("expected stop=true: reconcile must not continue past a timed-out LB")
 	}
-	cond := infrav1.FindCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
+	cond := apimeta.FindStatusCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != infrav1.ReasonProvisioningTimeout {
 		t.Fatalf("expected ControlPlaneLoadBalancerReady=False(ProvisioningTimeout) to survive, got %+v", cond)
 	}
@@ -123,14 +127,14 @@ func TestApplyControlPlaneLBOutcomeTimedOut(t *testing.T) {
 	}
 }
 
-// TestApplyControlPlaneLBOutcome covers the remaining outcome mapping:
+// TestApplyProvisioningOutcome covers the remaining outcome mapping:
 // RetryLater becomes a requeue with a Provisioning condition, success sets
 // True/Reconciled, and other errors propagate with a ReconcileFailed
 // condition.
-func TestApplyControlPlaneLBOutcome(t *testing.T) {
+func TestApplyProvisioningOutcome(t *testing.T) {
 	t.Run("RetryLater requeues with Provisioning condition", func(t *testing.T) {
 		otc := lbEnabledCluster()
-		res, stop, err := applyControlPlaneLBOutcome(otc,
+		res, stop, err := applyProvisioningOutcome(context.Background(), otc, infrav1.ConditionControlPlaneLoadBalancerReady,
 			&networking.RetryLaterError{After: 15 * time.Second, Msg: "still provisioning"})
 		if err != nil {
 			t.Fatalf("expected nil error, got %v", err)
@@ -142,7 +146,7 @@ func TestApplyControlPlaneLBOutcome(t *testing.T) {
 		if !stop {
 			t.Fatal("expected stop=true on requeue")
 		}
-		cond := infrav1.FindCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
+		cond := apimeta.FindStatusCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
 		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != infrav1.ReasonProvisioning {
 			t.Fatalf("expected ControlPlaneLoadBalancerReady=False(Provisioning), got %+v", cond)
 		}
@@ -150,14 +154,14 @@ func TestApplyControlPlaneLBOutcome(t *testing.T) {
 
 	t.Run("success sets True and continues", func(t *testing.T) {
 		otc := lbEnabledCluster()
-		res, stop, err := applyControlPlaneLBOutcome(otc, nil)
+		res, stop, err := applyProvisioningOutcome(context.Background(), otc, infrav1.ConditionControlPlaneLoadBalancerReady, nil)
 		if err != nil || !res.IsZero() {
 			t.Fatalf("expected clean continue, got res=%+v err=%v", res, err)
 		}
 		if stop {
 			t.Fatal("expected stop=false on success")
 		}
-		cond := infrav1.FindCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
+		cond := apimeta.FindStatusCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
 		if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != infrav1.ReasonReconciled {
 			t.Fatalf("expected ControlPlaneLoadBalancerReady=True(Reconciled), got %+v", cond)
 		}
@@ -166,7 +170,7 @@ func TestApplyControlPlaneLBOutcome(t *testing.T) {
 	t.Run("other errors propagate with ReconcileFailed condition", func(t *testing.T) {
 		otc := lbEnabledCluster()
 		wantErr := fmt.Errorf("boom")
-		res, stop, err := applyControlPlaneLBOutcome(otc, wantErr)
+		res, stop, err := applyProvisioningOutcome(context.Background(), otc, infrav1.ConditionControlPlaneLoadBalancerReady, wantErr)
 		if err != wantErr {
 			t.Fatalf("expected the error to propagate, got %v", err)
 		}
@@ -176,20 +180,20 @@ func TestApplyControlPlaneLBOutcome(t *testing.T) {
 		if !stop {
 			t.Fatal("expected stop=true on error")
 		}
-		cond := infrav1.FindCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
+		cond := apimeta.FindStatusCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady)
 		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != infrav1.ReasonReconcileFailed {
 			t.Fatalf("expected ControlPlaneLoadBalancerReady=False(ReconcileFailed), got %+v", cond)
 		}
 	})
 
-	t.Run("LB disabled sets no condition", func(t *testing.T) {
-		otc := &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}}
-		res, stop, err := applyControlPlaneLBOutcome(otc, nil)
-		if err != nil || !res.IsZero() || stop {
-			t.Fatalf("expected clean continue, got res=%+v stop=%v err=%v", res, stop, err)
+	t.Run("NAT timeout is mapped through the same helper", func(t *testing.T) {
+		otc := lbEnabledCluster()
+		res, stop, err := applyProvisioningOutcome(context.Background(), otc, infrav1.ConditionNATGatewayReady, networking.ErrNATGatewayTimedOut)
+		if err != nil || !res.IsZero() || !stop {
+			t.Fatalf("expected stop-clean, got res=%+v stop=%v err=%v", res, stop, err)
 		}
-		if cond := infrav1.FindCondition(otc.Status.Conditions, infrav1.ConditionControlPlaneLoadBalancerReady); cond != nil {
-			t.Fatalf("expected no condition when LB disabled, got %+v", cond)
+		if otc.Status.FailureMessage == nil || !strings.Contains(*otc.Status.FailureMessage, "NAT gateway") {
+			t.Fatalf("expected the NAT gateway named in the failure message, got %v", otc.Status.FailureMessage)
 		}
 	})
 }

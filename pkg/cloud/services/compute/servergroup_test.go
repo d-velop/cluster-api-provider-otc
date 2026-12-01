@@ -182,12 +182,6 @@ func TestFindOrCreateServerGroupConcurrentNoDuplicate(t *testing.T) {
 	}
 }
 
-func TestFindOrCreateServerGroupNilClient(t *testing.T) {
-	if _, err := FindOrCreateServerGroup(&cloud.Client{}, "c1-control-plane", "anti-affinity"); err == nil {
-		t.Fatal("expected error when Compute client is nil")
-	}
-}
-
 // listHandler returns an HTTP handler that serves the given server groups on
 // GET and dispatches DELETEs to del (which records the id and sets the status).
 func sgTestServer(t *testing.T, groups []map[string]any, del func(id string, w http.ResponseWriter)) *httptest.Server {
@@ -284,11 +278,5 @@ func TestDeleteServerGroupsForClusterEmptyNameNoOp(t *testing.T) {
 	defer srv.Close()
 	if err := DeleteServerGroupsForCluster(novaTestClient(srv), "ns1", ""); err != nil {
 		t.Errorf("empty cluster name must be a no-op returning nil, got %v", err)
-	}
-}
-
-func TestDeleteServerGroupsForClusterNilClient(t *testing.T) {
-	if err := DeleteServerGroupsForCluster(&cloud.Client{}, "ns1", "c1"); err == nil {
-		t.Fatal("expected error when Compute client is nil")
 	}
 }

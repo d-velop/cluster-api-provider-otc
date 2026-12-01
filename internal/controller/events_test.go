@@ -24,9 +24,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
+	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
+
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud/scope"
 )
 
@@ -67,16 +70,10 @@ func countContaining(events []string, substr string) int {
 	return n
 }
 
-// Cluster-scoped NAT gateway timeout event coverage (setNATGatewayTimeoutCondition)
-// lives in pkg/cloud/services/networking/natgateway_service_test.go alongside
-// the function itself.
-//
-// Control-plane LB timeout event coverage (setLoadBalancerTimeoutCondition,
-// formerly TestClusterProvisioningTimeoutEvents/TestClusterTimeoutEventNilRecorderNoPanic
-// here) lives in pkg/cloud/services/networking/loadbalancer_service_test.go
-// (TestLoadBalancerTimeoutConditionEmitsWarningEvent /
-// TestLoadBalancerTimeoutConditionNilRecorderNoPanic) alongside the function
-// itself.
+// Provisioning-timeout Warning event coverage (failProvisioningTimeout, shared
+// by the NAT gateway and control-plane LB stages) lives in
+// pkg/cloud/services/networking/{natgateway,loadbalancer}_service_test.go
+// alongside the function itself.
 
 func TestMachineFailedEvent(t *testing.T) {
 	scheme := infraScheme(t)
@@ -85,7 +82,14 @@ func TestMachineFailedEvent(t *testing.T) {
 	rec := record.NewFakeRecorder(8)
 	r := &OTCMachineReconciler{Client: c, Recorder: rec}
 
-	machineScope := &scope.MachineScope{Client: c, OTCMachine: otcm}
+	machineScope := mustMachineScope(t, scope.MachineScopeParams{
+		Client:     c,
+		Cluster:    &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
+		Machine:    &clusterv1.Machine{ObjectMeta: metav1.ObjectMeta{Name: "m1", Namespace: "default"}},
+		OTCCluster: &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
+		OTCMachine: otcm,
+		OTCClient:  &cloud.Client{},
+	})
 	if err := r.markFailed(context.Background(), machineScope, infrav1.CreateMachineError, "instance entered ERROR"); err != nil {
 		t.Fatalf("markFailed returned error: %v", err)
 	}

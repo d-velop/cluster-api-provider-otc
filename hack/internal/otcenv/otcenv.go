@@ -33,9 +33,8 @@ import (
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
 )
 
-// DefaultRegion is used when OTC_REGION is unset — the default every hack
-// tool historically applied.
-const DefaultRegion = "eu-de"
+// DefaultRegion is used when OTC_REGION is unset.
+const DefaultRegion = cloud.DefaultRegion
 
 // firstEnv returns the value of the first environment variable in names that
 // is set to a non-empty value.

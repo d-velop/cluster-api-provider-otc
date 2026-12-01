@@ -27,7 +27,6 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
-	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
@@ -55,17 +54,12 @@ func deleteTestClusterScope(t *testing.T, srvURL string, otc *infrav1.OTCCluster
 	plainClient := func() *golangsdk.ServiceClient {
 		return &golangsdk.ServiceClient{ProviderClient: &golangsdk.ProviderClient{}, Endpoint: srvURL + "/"}
 	}
-	return &scope.ClusterScope{
-		Client:     c,
-		Cluster:    &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
-		OTCCluster: otc,
-		OTCClient: &cloud.Client{
-			NetworkV1:      pidClient(),
-			Network:        pidClient(),
-			NAT:            plainClient(),
-			LoadBalancerV2: plainClient(),
-		},
-	}
+	return mustClusterScope(t, c, otc, &cloud.Client{
+		NetworkV1:      pidClient(),
+		Network:        pidClient(),
+		NAT:            plainClient(),
+		LoadBalancerV2: plainClient(),
+	})
 }
 
 // deleteOrderTestCluster builds the full OTCCluster fixture for

@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	infrav1 "github.com/d-velop/cluster-api-provider-otc/api/v1beta1"
 	"github.com/d-velop/cluster-api-provider-otc/pkg/cloud"
 	golangsdk "github.com/opentelekomcloud/gophertelekomcloud"
 )
@@ -31,6 +32,11 @@ func elbTestClient(srv *httptest.Server) *cloud.Client {
 		ProviderClient: &golangsdk.ProviderClient{},
 		Endpoint:       srv.URL + "/",
 	}}
+}
+
+// dedicatedBackend binds the dedicated (ELB v3) backend to the fake server.
+func dedicatedBackend(srv *httptest.Server) lbBackend {
+	return backendForType(elbTestClient(srv), infrav1.LoadBalancerTypeDedicated)
 }
 
 func TestGetLoadBalancerParsesStatus(t *testing.T) {
@@ -53,7 +59,7 @@ func TestGetLoadBalancerParsesStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	lb, err := GetLoadBalancer(elbTestClient(srv), "lb-1")
+	lb, err := dedicatedBackend(srv).get("lb-1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -115,8 +121,10 @@ func TestCreateControlPlaneLBRequiresArgs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := CreateControlPlaneLB(&cloud.Client{}, "test-lb",
-				tt.vpcID, tt.neutronSubnetID, tt.neutronNetworkID, tt.eipID, tt.azs)
+			_, err := dedicatedV3Backend{}.create(lbCreateParams{
+				Name: "test-lb", VPCID: tt.vpcID, NeutronSubnetID: tt.neutronSubnetID,
+				NeutronNetworkID: tt.neutronNetworkID, EIPID: tt.eipID, AvailabilityZones: tt.azs,
+			})
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -130,8 +138,7 @@ func TestCreateControlPlaneLBRequiresArgs(t *testing.T) {
 // TestSharedDeleteEmptyIDNoOp / TestDeleteSharedLoadBalancerPropagatesError.
 
 func TestDeleteCascadeOrderAndEndpoints(t *testing.T) {
-	assertLBDeleteCascadeOrderAndEndpoints(t, elbTestClient,
-		DeleteHealthMonitor, DeletePool, DeleteListener, DeleteLoadBalancer,
+	assertLBDeleteCascadeOrderAndEndpoints(t, dedicatedBackend,
 		[]string{
 			"/healthmonitors/mon-1",
 			"/pools/pool-1",
@@ -141,14 +148,13 @@ func TestDeleteCascadeOrderAndEndpoints(t *testing.T) {
 }
 
 // assertLBDeleteCascadeOrderAndEndpoints drives one LB backend's four delete
-// functions in the exact order reconcileDelete uses (monitor -> pool ->
-// listener -> LB) against one fake server, asserting each hits the expected
-// endpoint and that the sequence is preserved. Shared by the dedicated (v3)
-// and shared (v2) backend tests.
+// methods in the exact order lbTeardown uses (monitor -> pool -> listener ->
+// LB) against one fake server, asserting each hits the expected endpoint and
+// that the sequence is preserved. Shared by the dedicated (v3) and shared
+// (v2) backend tests.
 func assertLBDeleteCascadeOrderAndEndpoints(
 	t *testing.T,
-	newClient func(*httptest.Server) *cloud.Client,
-	deleteMonitor, deletePool, deleteListener, deleteLB func(*cloud.Client, string) error,
+	newBackend func(*httptest.Server) lbBackend,
 	want []string,
 ) {
 	t.Helper()
@@ -162,18 +168,18 @@ func assertLBDeleteCascadeOrderAndEndpoints(
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
-	c := newClient(srv)
+	b := newBackend(srv)
 
-	if err := deleteMonitor(c, "mon-1"); err != nil {
+	if err := b.deleteMonitor("mon-1"); err != nil {
 		t.Fatalf("delete monitor: %v", err)
 	}
-	if err := deletePool(c, "pool-1"); err != nil {
+	if err := b.deletePool("pool-1"); err != nil {
 		t.Fatalf("delete pool: %v", err)
 	}
-	if err := deleteListener(c, "lsn-1"); err != nil {
+	if err := b.deleteListener("lsn-1"); err != nil {
 		t.Fatalf("delete listener: %v", err)
 	}
-	if err := deleteLB(c, "lb-1"); err != nil {
+	if err := b.deleteLoadBalancer("lb-1"); err != nil {
 		t.Fatalf("delete lb: %v", err)
 	}
 
@@ -195,61 +201,61 @@ func TestDelete404Tolerant(t *testing.T) {
 		http.Error(w, `{"code":"404"}`, http.StatusNotFound)
 	}))
 	defer srv.Close()
-	c := elbTestClient(srv)
+	assertLBDelete404Tolerant(t, dedicatedBackend(srv))
+}
 
-	if err := DeleteHealthMonitor(c, "mon-1"); err != nil {
+// assertLBDelete404Tolerant proves every delete on one backend swallows a
+// 404; the fake server behind b must answer every request with 404.
+func assertLBDelete404Tolerant(t *testing.T, b lbBackend) {
+	t.Helper()
+	if err := b.deleteMonitor("mon-1"); err != nil {
 		t.Errorf("monitor delete should tolerate 404, got %v", err)
 	}
-	if err := DeletePool(c, "pool-1"); err != nil {
+	if err := b.deletePool("pool-1"); err != nil {
 		t.Errorf("pool delete should tolerate 404, got %v", err)
 	}
-	if err := DeleteListener(c, "lsn-1"); err != nil {
+	if err := b.deleteListener("lsn-1"); err != nil {
 		t.Errorf("listener delete should tolerate 404, got %v", err)
 	}
-	if err := DeleteLoadBalancer(c, "lb-1"); err != nil {
+	if err := b.deleteLoadBalancer("lb-1"); err != nil {
 		t.Errorf("lb delete should tolerate 404, got %v", err)
 	}
-	if err := DeregisterPoolMember(c, "pool-1", "mem-1"); err != nil {
+	if err := b.deregisterMember("pool-1", "mem-1"); err != nil {
 		t.Errorf("member delete should tolerate 404, got %v", err)
 	}
 }
 
-// assertLBDeleteEmptyIDNoOp asserts one LB backend's child-delete primitives
-// short-circuit on empty IDs before any API call. reconcileDelete passes
+// assertLBDeleteEmptyIDNoOp asserts one LB backend's delete methods
+// short-circuit on empty IDs before any API call. lbTeardown passes
 // lb.MonitorID/PoolID/ListenerID which are "" for children never created
 // (e.g. LB create failed early); those must be silent no-ops, not requests
 // against an empty path. Shared by the dedicated (v3) and shared (v2)
 // backend tests.
-func assertLBDeleteEmptyIDNoOp(
-	t *testing.T,
-	newClient func(*httptest.Server) *cloud.Client,
-	deleteMonitor, deletePool, deleteListener, deleteLB func(*cloud.Client, string) error,
-	deleteMember func(*cloud.Client, string, string) error,
-) {
+func assertLBDeleteEmptyIDNoOp(t *testing.T, newBackend func(*httptest.Server) lbBackend) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("no request expected for empty id, got %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	c := newClient(srv)
+	b := newBackend(srv)
 
-	if err := deleteMonitor(c, ""); err != nil {
+	if err := b.deleteMonitor(""); err != nil {
 		t.Errorf("empty monitor id: %v", err)
 	}
-	if err := deletePool(c, ""); err != nil {
+	if err := b.deletePool(""); err != nil {
 		t.Errorf("empty pool id: %v", err)
 	}
-	if err := deleteListener(c, ""); err != nil {
+	if err := b.deleteListener(""); err != nil {
 		t.Errorf("empty listener id: %v", err)
 	}
-	if err := deleteLB(c, ""); err != nil {
+	if err := b.deleteLoadBalancer(""); err != nil {
 		t.Errorf("empty lb id: %v", err)
 	}
-	if err := deleteMember(c, "", "mem-1"); err != nil {
+	if err := b.deregisterMember("", "mem-1"); err != nil {
 		t.Errorf("empty pool id (member): %v", err)
 	}
-	if err := deleteMember(c, "pool-1", ""); err != nil {
+	if err := b.deregisterMember("pool-1", ""); err != nil {
 		t.Errorf("empty member id: %v", err)
 	}
 }
@@ -257,9 +263,7 @@ func assertLBDeleteEmptyIDNoOp(
 // TestDeleteEmptyIDNoOp covers the dedicated (ELB v3) backend's empty-id
 // guards.
 func TestDeleteEmptyIDNoOp(t *testing.T) {
-	assertLBDeleteEmptyIDNoOp(t, elbTestClient,
-		DeleteHealthMonitor, DeletePool, DeleteListener, DeleteLoadBalancer,
-		DeregisterPoolMember)
+	assertLBDeleteEmptyIDNoOp(t, dedicatedBackend)
 }
 
 // TestDeleteLoadBalancerPropagatesError mirrors
@@ -272,7 +276,7 @@ func TestDeleteLoadBalancerPropagatesError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if err := DeleteLoadBalancer(elbTestClient(srv), "lb-1"); err == nil {
+	if err := dedicatedBackend(srv).deleteLoadBalancer("lb-1"); err == nil {
 		t.Fatal("expected non-404 error to propagate, got nil")
 	}
 }

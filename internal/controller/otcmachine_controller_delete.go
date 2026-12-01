@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"time"
 
-	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -48,10 +47,11 @@ func (r *OTCMachineReconciler) patchMachineStatus(ctx context.Context, otcMachin
 // member, delete the instance (async, non-blocking), release the per-machine
 // FIP, then drop the finalizer.
 func (r *OTCMachineReconciler) reconcileDelete(ctx context.Context, machineScope *scope.MachineScope) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
 	otcMachine := machineScope.OTCMachine
 	computeSvc := compute.NewService(machineScope, r.Recorder)
 
-	klog.InfoS("Deleting OTCMachine", "machine", machineScope.Name())
+	log.Info("Deleting OTCMachine", "machine", machineScope.Name())
 
 	// An in-flight create job means an ECS instance may still materialize after
 	// this delete. Resolve the job to its instance BEFORE tearing down —
@@ -72,9 +72,9 @@ func (r *OTCMachineReconciler) reconcileDelete(ctx context.Context, machineScope
 			}
 		case compute.JobFailed:
 			// The job produced no instance; nothing to clean up.
-			klog.InfoS("Create job failed; no instance to delete", "machine", machineScope.Name(), "reason", jobRes.FailReason)
+			log.Info("Create job failed; no instance to delete", "machine", machineScope.Name(), "reason", jobRes.FailReason)
 		default:
-			klog.InfoS("Create job still running; waiting before delete", "machine", machineScope.Name(), "jobID", *otcMachine.Status.JobID)
+			log.Info("Create job still running; waiting before delete", "machine", machineScope.Name(), "jobID", *otcMachine.Status.JobID)
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
 	}
@@ -130,6 +130,7 @@ func (r *OTCMachineReconciler) reconcileDelete(ctx context.Context, machineScope
 // Result means "return to the caller now" (requeue while the job runs); a
 // zero Result with nil error means the teardown can continue this pass.
 func (r *OTCMachineReconciler) submitInstanceDelete(ctx context.Context, machineScope *scope.MachineScope) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
 	otcMachine := machineScope.OTCMachine
 	jobID, err := compute.SubmitInstanceDelete(machineScope.OTCClient, *otcMachine.Status.InstanceID)
 	if err != nil {
@@ -139,7 +140,7 @@ func (r *OTCMachineReconciler) submitInstanceDelete(ctx context.Context, machine
 		if err := r.patchMachineStatus(ctx, otcMachine, func() { otcMachine.Status.JobID = &jobID }); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to persist delete job ID: %w", err)
 		}
-		klog.InfoS("Instance delete submitted, polling for completion", "machine", machineScope.Name(), "jobID", jobID)
+		log.Info("Instance delete submitted, polling for completion", "machine", machineScope.Name(), "jobID", jobID)
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 	// Instance already gone (deleted out-of-band) — proceed with the

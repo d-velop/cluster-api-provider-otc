@@ -26,9 +26,9 @@ import (
 	"testing"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
-	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -54,18 +54,13 @@ func natClusterScope(t *testing.T, srvURL string, otc *infrav1.OTCCluster) *scop
 	t.Helper()
 	scheme := serviceTestScheme(t)
 	c := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(otc).WithStatusSubresource(otc).Build()
-	return &scope.ClusterScope{
-		Client:     c,
-		Cluster:    &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}},
-		OTCCluster: otc,
-		OTCClient: &cloud.Client{
-			NetworkV1: networkV1Client(srvURL),
-			NAT: &golangsdk.ServiceClient{
-				ProviderClient: &golangsdk.ProviderClient{},
-				Endpoint:       srvURL + "/",
-			},
+	return mustClusterScope(t, c, otc, &cloud.Client{
+		NetworkV1: networkV1Client(srvURL),
+		NAT: &golangsdk.ServiceClient{
+			ProviderClient: &golangsdk.ProviderClient{},
+			Endpoint:       srvURL + "/",
 		},
-	}
+	})
 }
 
 // natFullFlowState tracks which resources the fake server in
@@ -266,7 +261,7 @@ func TestReconcileNATGatewayTimeoutSetsConditionAndSentinel(t *testing.T) {
 		t.Fatalf("expected ErrNATGatewayTimedOut, got %v", err)
 	}
 
-	cond := infrav1.FindCondition(otc.Status.Conditions, infrav1.ConditionNATGatewayReady)
+	cond := apimeta.FindStatusCondition(otc.Status.Conditions, infrav1.ConditionNATGatewayReady)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != infrav1.ReasonProvisioningTimeout {
 		t.Fatalf("expected NATGatewayReady=False(ProvisioningTimeout), got %+v", cond)
 	}
@@ -275,7 +270,7 @@ func TestReconcileNATGatewayTimeoutSetsConditionAndSentinel(t *testing.T) {
 	if err := clusterScope.Get(ctx, client.ObjectKey{Namespace: "default", Name: "c1"}, got); err != nil {
 		t.Fatal(err)
 	}
-	gotCond := infrav1.FindCondition(got.Status.Conditions, infrav1.ConditionNATGatewayReady)
+	gotCond := apimeta.FindStatusCondition(got.Status.Conditions, infrav1.ConditionNATGatewayReady)
 	if gotCond == nil || gotCond.Status != metav1.ConditionFalse || gotCond.Reason != infrav1.ReasonProvisioningTimeout {
 		t.Fatalf("expected the condition to be persisted to the mgmt server, got %+v", gotCond)
 	}
@@ -305,17 +300,17 @@ func TestReconcileNATGatewayShortCircuitsAfterTimeout(t *testing.T) {
 }
 
 // TestNATGatewayTimeoutConditionEmitsWarningEvent covers the event-emission
-// side of setNATGatewayTimeoutCondition (relocated from the OTCCluster
+// side of failProvisioningTimeout (NAT stage) (relocated from the OTCCluster
 // controller's events_test.go alongside the function itself).
 func TestNATGatewayTimeoutConditionEmitsWarningEvent(t *testing.T) {
 	otc := &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}}
 	scheme := serviceTestScheme(t)
 	c := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(otc).WithStatusSubresource(otc).Build()
-	clusterScope := &scope.ClusterScope{Client: c, OTCCluster: otc}
+	clusterScope := mustClusterScope(t, c, otc, &cloud.Client{})
 	rec := record.NewFakeRecorder(4)
 	svc := NewService(clusterScope, rec)
 
-	err := svc.setNATGatewayTimeoutCondition(context.Background(), "PENDING_CREATE")
+	err := svc.failProvisioningTimeout(context.Background(), natStage, "PENDING_CREATE")
 	if !errors.Is(err, ErrNATGatewayTimedOut) {
 		t.Fatalf("expected ErrNATGatewayTimedOut, got %v", err)
 	}
@@ -336,10 +331,10 @@ func TestNATGatewayTimeoutConditionNilRecorderNoPanic(t *testing.T) {
 	otc := &infrav1.OTCCluster{ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default"}}
 	scheme := serviceTestScheme(t)
 	c := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(otc).WithStatusSubresource(otc).Build()
-	clusterScope := &scope.ClusterScope{Client: c, OTCCluster: otc}
+	clusterScope := mustClusterScope(t, c, otc, &cloud.Client{})
 	svc := NewService(clusterScope, nil)
 
-	err := svc.setNATGatewayTimeoutCondition(context.Background(), "PENDING_CREATE")
+	err := svc.failProvisioningTimeout(context.Background(), natStage, "PENDING_CREATE")
 	if !errors.Is(err, ErrNATGatewayTimedOut) {
 		t.Fatalf("expected ErrNATGatewayTimedOut, got %v", err)
 	}

@@ -17,7 +17,7 @@ Multi-AZ spread and anti-affinity are implemented and E2E-proven (3 CP across
 
 | Piece | State | Evidence |
 | --- | --- | --- |
-| Shared LB (the default type) AZ placement | ❌ Neutron LBaaS v2 has no AZ list — inherent to the backend; use `type: dedicated` for AZ-pinned LBs | `loadbalancer_backend_shared.go` |
+| Shared LB (the default type) AZ placement | ❌ Neutron LBaaS v2 has no AZ list — inherent to the backend; use `type: dedicated` for AZ-pinned LBs | `loadbalancer_shared.go` |
 | Failure domains `ControlPlane` flag | ⚠️ all marked `true` — worker-only AZs deferred (matches CAPA/CAPZ defaults, see P2) | `buildFailureDomains` |
 
 ## Broader day-2 gaps

@@ -33,8 +33,3 @@ func SetCondition(conditions *[]metav1.Condition, generation int64, condType str
 		ObservedGeneration: generation,
 	})
 }
-
-// FindCondition returns the condition of the given type, or nil if absent.
-func FindCondition(conditions []metav1.Condition, condType string) *metav1.Condition {
-	return apimeta.FindStatusCondition(conditions, condType)
-}

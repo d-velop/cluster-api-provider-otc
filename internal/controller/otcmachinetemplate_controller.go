@@ -23,7 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/klog/v2"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/predicates"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -47,9 +47,10 @@ type OTCMachineTemplateReconciler struct {
 	// when non-empty, only resources labeled with it are reconciled.
 	WatchFilterValue string
 
-	// flavorCapacityFor resolves the flavor sizing. Overridable in tests;
-	// nil = compute.GetFlavorCapacity against the scope's OTC client.
-	flavorCapacityFor func(clusterScope *scope.ClusterScope, flavor string) (compute.FlavorCapacity, error)
+	// flavorCapacityFor resolves the flavor sizing for the template's owning
+	// cluster. Overridable in tests (no OTC credentials there); nil =
+	// authenticate via a ClusterScope and query Nova (defaultFlavorCapacity).
+	flavorCapacityFor func(ctx context.Context, cluster *clusterv1.Cluster, otcCluster *infrav1.OTCCluster, flavor string) (compute.FlavorCapacity, error)
 }
 
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=otcmachinetemplates,verbs=get;list;watch
@@ -59,6 +60,7 @@ type OTCMachineTemplateReconciler struct {
 // spec's template is immutable (webhook-enforced), so a set Capacity never
 // drifts and short-circuits every later reconcile.
 func (r *OTCMachineTemplateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := ctrl.LoggerFrom(ctx)
 	tmpl := &infrav1.OTCMachineTemplate{}
 	if err := r.Get(ctx, req.NamespacedName, tmpl); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -79,8 +81,8 @@ func (r *OTCMachineTemplateReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 	if cluster == nil {
-		klog.V(2).InfoS("OTCMachineTemplate has no owner Cluster yet; skipping capacity resolution",
-			"template", klog.KObj(tmpl))
+		log.V(2).Info("OTCMachineTemplate has no owner Cluster yet; skipping capacity resolution",
+			"template", client.ObjectKeyFromObject(tmpl))
 		return ctrl.Result{}, nil
 	}
 	if !cluster.Spec.InfrastructureRef.IsDefined() {
@@ -91,20 +93,7 @@ func (r *OTCMachineTemplateReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	capFor := r.flavorCapacityFor
-	if capFor == nil {
-		capFor = func(cs *scope.ClusterScope, flavor string) (compute.FlavorCapacity, error) {
-			return compute.GetFlavorCapacity(cs.OTCClient, flavor)
-		}
-	}
-	clusterScope, err := scope.NewClusterScope(ctx, scope.ClusterScopeParams{
-		Client: r.Client, Cluster: cluster, OTCCluster: otcCluster,
-	})
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to create cluster scope: %w", err)
-	}
-
-	capacity, err := capFor(clusterScope, tmpl.Spec.Template.Spec.Flavor)
+	capacity, err := r.flavorCapacity(ctx, cluster, otcCluster, tmpl.Spec.Template.Spec.Flavor)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to resolve capacity for OTCMachineTemplate %s: %w", req.NamespacedName, err)
 	}
@@ -116,9 +105,34 @@ func (r *OTCMachineTemplateReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if err := r.Status().Update(ctx, tmpl); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to update OTCMachineTemplate status: %w", err)
 	}
-	klog.InfoS("OTCMachineTemplate capacity resolved from ECS flavor", "template", klog.KObj(tmpl),
+	log.Info("OTCMachineTemplate capacity resolved from ECS flavor", "template", client.ObjectKeyFromObject(tmpl),
 		"flavor", tmpl.Spec.Template.Spec.Flavor, "cpu", capacity.VCPUs, "memoryMiB", capacity.RAMMiB)
 	return ctrl.Result{}, nil
+}
+
+// flavorCapacity resolves the flavor sizing, honoring the test seam
+// (r.flavorCapacityFor).
+func (r *OTCMachineTemplateReconciler) flavorCapacity(
+	ctx context.Context, cluster *clusterv1.Cluster, otcCluster *infrav1.OTCCluster, flavor string,
+) (compute.FlavorCapacity, error) {
+	if r.flavorCapacityFor != nil {
+		return r.flavorCapacityFor(ctx, cluster, otcCluster, flavor)
+	}
+	return defaultFlavorCapacity(ctx, r.Client, cluster, otcCluster, flavor)
+}
+
+// defaultFlavorCapacity authenticates against OTC with the owning cluster's
+// credentials and reads the flavor from Nova.
+func defaultFlavorCapacity(
+	ctx context.Context, c client.Client, cluster *clusterv1.Cluster, otcCluster *infrav1.OTCCluster, flavor string,
+) (compute.FlavorCapacity, error) {
+	clusterScope, err := scope.NewClusterScope(ctx, scope.ClusterScopeParams{
+		Client: c, Cluster: cluster, OTCCluster: otcCluster,
+	})
+	if err != nil {
+		return compute.FlavorCapacity{}, fmt.Errorf("failed to create cluster scope: %w", err)
+	}
+	return compute.GetFlavorCapacity(clusterScope.OTCClient, flavor)
 }
 
 // SetupWithManager sets up the controller with the Manager.
